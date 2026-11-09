@@ -22,6 +22,52 @@ static void descriptor(st_tensor *tensor, const char *name, size_t rows, size_t 
     tensor->end = (rows ? rows * (cols ? cols : 1) : 1) * dtype;
 }
 
+static void bf16_raw_tests(void)
+{
+    lunelette_metal_weights weights = {0};
+    st_tensor tensor = {0};
+    tensor.dtype = ST_BF16;
+    tensor.end = 65538;
+    weights.file.tensors = &tensor;
+    weights.file.count = 1;
+    weights.weights[0].tensor = &tensor;
+    weights.weights[0].elements = 32769;
+    weights.file.file = tmpfile();
+    CHECK(weights.file.file);
+    unsigned char bytes[65538] = {0}, out[65540];
+    /* Cross the bounded-read boundary, including signed zero and a subnormal. */
+    bytes[1] = 0x80;
+    bytes[65536] = 1;
+    CHECK(fwrite(bytes, 1, sizeof bytes, weights.file.file) == sizeof bytes);
+    CHECK(fflush(weights.file.file) == 0);
+    char error[512];
+    CHECK(!lunelette_metal_weights_load_bf16_raw(&weights, out, 32769, error, sizeof error));
+    CHECK(!memcmp(bytes, out, sizeof bytes));
+    CHECK(signbit(st_bf16_to_f32((uint16_t)(out[0] | (unsigned)out[1] << 8))));
+    CHECK(lunelette_metal_weights_load_bf16_raw(&weights, out, 32768, error, sizeof error));
+    CHECK(lunelette_metal_weights_load_bf16_raw(&weights, NULL, 32769, error, sizeof error));
+    const unsigned rejected[] = {0x7f80, 0xff80, 0x7fc0, 0x7f81, 0xffc0};
+    for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; i++) {
+        unsigned bits = rejected[i];
+        bytes[65536] = bits & 255;
+        bytes[65537] = bits >> 8;
+        rewind(weights.file.file);
+        CHECK(fwrite(bytes, 1, sizeof bytes, weights.file.file) == sizeof bytes);
+        CHECK(fflush(weights.file.file) == 0);
+        CHECK(lunelette_metal_weights_load_bf16_raw(&weights, out, 32769, error, sizeof error));
+        CHECK(strstr(error, "nonfinite"));
+    }
+    tensor.dtype = ST_F8_E4M3;
+    CHECK(lunelette_metal_weights_load_bf16_raw(&weights, out, 32769, error, sizeof error));
+    tensor.dtype = ST_BF16;
+    tensor.end--;
+    CHECK(lunelette_metal_weights_load_bf16_raw(&weights, out, 32769, error, sizeof error));
+    tensor.end = 65540;
+    weights.weights[0].elements = 32770;
+    CHECK(lunelette_metal_weights_load_bf16_raw(&weights, out, 32770, error, sizeof error));
+    CHECK(fclose(weights.file.file) == 0);
+}
+
 static void raw_tests(void)
 {
     lunelette_metal_weights weights = {0};
@@ -36,7 +82,7 @@ static void raw_tests(void)
     weights.weights[3].tensor = &tensor;
     weights.weights[3].elements = 254;
     weights.weights[3].scale = st_bf16_to_f32(0x39fb);
-    unsigned char bytes[65538], out[65538];
+    unsigned char bytes[65538], out[65540];
     size_t count = 0;
     for (unsigned code = 0; code < 256; code++) {
         if (code != 127 && code != 255) {
@@ -112,6 +158,7 @@ static void raw_tests(void)
 
 int main(int argc, char **argv)
 {
+    bf16_raw_tests();
     raw_tests();
     (void)argc;
     (void)argv;
@@ -155,10 +202,10 @@ int main(int argc, char **argv)
     CHECK(memory.total_bytes == 13858370560ULL);
     CHECK(!lunelette_metal_weights_account_configured(&weights, LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC,
         (lunelette_metal_limits){256, 256}, &memory));
-    CHECK(memory.weight_bytes == 4637454336ULL && memory.conversion_stage_bytes == 113246208ULL);
-    CHECK(memory.weight_bytes + memory.conversion_stage_bytes == 4750700544ULL);
+    CHECK(memory.weight_bytes == 3832147968ULL && memory.conversion_stage_bytes == 113246208ULL);
+    CHECK(memory.weight_bytes + memory.conversion_stage_bytes == 3945394176ULL);
     CHECK(memory.scratch_bytes == 87819264 && memory.kv_bytes == 54525952);
-    CHECK(memory.total_bytes == 4893045760ULL);
+    CHECK(memory.total_bytes == 4087739392ULL);
     lunelette_metal_memory arithmetic = memory;
     CHECK(!lunelette_metal_weights_account_configured(&weights, LUNELETTE_METAL_COMPACT_FP8_LOOKUP,
         (lunelette_metal_limits){256, 256}, &memory));

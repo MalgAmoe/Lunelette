@@ -21,10 +21,10 @@ int lunelette_metal_encode_operator(LuneletteMetalOwner *owner, id<MTLCommandBuf
         [encoder setBuffer:owner->buffers[METAL_SIN] offset:0 atIndex:4];
         [encoder setBuffer:owner->buffers[METAL_POSITIONS] offset:0 atIndex:5];
     }
-    bool groups = operation == METAL_PROJECT || operation == METAL_NORM ||
-        operation == METAL_SCORES;
+    bool groups = operation == METAL_PROJECT || operation == METAL_PROJECT_BF16 ||
+        operation == METAL_NORM || operation == METAL_SCORES;
     NSUInteger threads;
-    if (operation == METAL_PROJECT) {
+    if (operation == METAL_PROJECT || operation == METAL_PROJECT_BF16) {
         threads = (NSUInteger)x * z;
     } else if (operation == METAL_NORM) {
         threads = count;
@@ -204,7 +204,9 @@ int lunelette_metal_encode(LuneletteMetalOwner *owner, id<MTLCommandBuffer> comm
     if (lunelette_metal_encode_operator(owner, command, METAL_NORM, owner->weights[1],
             owner->buffers[METAL_X], owner->buffers[METAL_FINAL],
             LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0) ||
-        lunelette_metal_encode_operator(owner, command, METAL_PROJECT, owner->weights[0],
+        lunelette_metal_encode_operator(owner, command,
+            owner->memory.strategy == LUNELETTE_METAL_RESIDENT_FP32 ?
+                METAL_PROJECT : METAL_PROJECT_BF16, owner->weights[0],
             owner->buffers[METAL_FINAL], owner->buffers[METAL_LOGITS],
             LUNELETTE_MODEL_VOCAB, LUNELETTE_MODEL_HIDDEN, 1, 1,
             (count - 1) * LUNELETTE_MODEL_HIDDEN * sizeof(float))) {

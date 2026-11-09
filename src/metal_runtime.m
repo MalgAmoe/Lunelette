@@ -128,7 +128,7 @@ int lunelette_metal_create_pipelines(LuneletteMetalOwner *owner, char *error, si
         return -1;
     }
     NSArray<NSString *> *names = @[@"project", @"norm", @"element", @"rope", @"scores", @"attend",
-        @"convert_fp8", @"project_fp8", @"project_fp8_lookup"];
+        @"convert_fp8", @"project_fp8", @"project_fp8_lookup", @"project_bf16"];
     for (size_t i = 0; i < METAL_PIPELINE_COUNT; i++) {
         id<MTLFunction> function = [library newFunctionWithName:names[i]];
         if (function) {
@@ -251,9 +251,11 @@ lunelette_metal *lunelette_metal_create_configured(const char *path,
             bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
                 strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
                 staged.weights[i].tensor->dtype == ST_F8_E4M3;
+            bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
+            size_t element_bytes = compact ? 1 : (bf16_head ? 2 : sizeof(float));
             size_t bytes;
             if (metal_plan_buffer_fits(staged.weights[i].elements,
-                    compact ? 1 : sizeof(float), maximum, &bytes)) {
+                    element_bytes, maximum, &bytes)) {
                 snprintf(error, capacity, "Metal weight exceeds device maxBufferLength: %s",
                     staged.weights[i].tensor->name);
                 goto cleanup;
@@ -282,16 +284,23 @@ lunelette_metal *lunelette_metal_create_configured(const char *path,
             bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
                 strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
                 staged.weights[i].tensor->dtype == ST_F8_E4M3;
+            bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
+            size_t element_bytes = compact ? 1 : (bf16_head ? 2 : sizeof(float));
             owner->scales[i] = staged.weights[i].scale;
             owner->weights[i] = [owner->device
-                newBufferWithLength:staged.weights[i].elements * (compact ? 1 : sizeof(float))
+                newBufferWithLength:staged.weights[i].elements * element_bytes
                 options:MTLResourceStorageModeShared];
             if (!owner->weights[i]) {
                 snprintf(error, capacity, "Metal weight allocation failed: %s",
                     staged.weights[i].tensor->name);
                 goto cleanup;
             }
-            if (compact) {
+            if (bf16_head) {
+                if (lunelette_metal_weights_load_bf16_raw(&staged, owner->weights[i].contents,
+                        staged.weights[i].elements, error, capacity)) {
+                    goto cleanup;
+                }
+            } else if (compact) {
                 if (lunelette_metal_weights_load_raw(&staged, i, owner->weights[i].contents,
                         staged.weights[i].elements, error, capacity)) {
                     goto cleanup;
@@ -389,9 +398,18 @@ static int execute(lunelette_metal *context, const int64_t *ids, size_t count,
         const float *embedding = owner->weights[0].contents;
         uint32_t *positions = owner->buffers[METAL_POSITIONS].contents;
         for (size_t i = 0; i < count; i++) {
-            memcpy(input + i * LUNELETTE_MODEL_HIDDEN,
-                embedding + (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN,
-                LUNELETTE_MODEL_HIDDEN * sizeof(float));
+            if (owner->memory.strategy == LUNELETTE_METAL_RESIDENT_FP32) {
+                memcpy(input + i * LUNELETTE_MODEL_HIDDEN,
+                    embedding + (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN,
+                    LUNELETTE_MODEL_HIDDEN * sizeof(float));
+            } else {
+                const unsigned char *row = (const unsigned char *)embedding +
+                    (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN * 2;
+                for (size_t column = 0; column < LUNELETTE_MODEL_HIDDEN; column++) {
+                    input[i * LUNELETTE_MODEL_HIDDEN + column] = st_bf16_to_f32(
+                        (uint16_t)(row[2 * column] | (unsigned)row[2 * column + 1] << 8));
+                }
+            }
             positions[i] = (uint32_t)(owner->length + i);
             if (lunelette_metal_yarn(positions[i],
                     (float *)owner->buffers[METAL_COS].contents + i * LUNELETTE_MODEL_HEAD_DIM,

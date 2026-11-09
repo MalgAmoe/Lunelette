@@ -270,3 +270,25 @@ kernel void project_fp8_lookup(device const uchar *packed [[buffer(0)]],
         output[token * dims.x + row] = sum;
     }
 }
+
+kernel void project_bf16(device const ushort *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]], device float *output [[buffer(2)]],
+    constant uint4 &dims [[buffer(3)]], uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]])
+{
+    uint row = group % dims.x;
+    uint token = group / dims.x;
+    float sum = 0;
+    float correction = 0;
+    for (uint column = lane; column < dims.y; column += width) {
+        float product = as_type<float>(uint(weights[row * dims.y + column]) << 16) * input[token * dims.y + column];
+        float value = product - correction;
+        float next = sum + value;
+        correction = (next - sum) - value;
+        sum = next;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        output[token * dims.x + row] = sum;
+    }
+}

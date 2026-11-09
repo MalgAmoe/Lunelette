@@ -230,6 +230,45 @@ failure:
     return -1;
 }
 
+int lunelette_metal_weights_load_bf16_raw(lunelette_metal_weights *weights,
+    unsigned char *out, size_t count, char *error, size_t capacity)
+{
+    const st_tensor *tensor = weights ? weights->weights[0].tensor : NULL;
+    const char *reason = "expected exact BF16 embedding count and destination";
+    if (!tensor || !out || !count || tensor->dtype != ST_BF16 ||
+        count != weights->weights[0].elements || count > SIZE_MAX / 2 ||
+        tensor->end < tensor->begin || tensor->end - tensor->begin != count * 2) {
+        goto failure;
+    }
+    unsigned char bytes[65536];
+    for (size_t offset = 0; offset < count;) {
+        size_t chunk = count - offset;
+        if (chunk > sizeof bytes / 2) {
+            chunk = sizeof bytes / 2;
+        }
+        reason = "bounded BF16 payload read failed";
+        if (st_read(&weights->file, tensor, (uint64_t)offset * 2, bytes, chunk * 2)) {
+            goto failure;
+        }
+        for (size_t i = 0; i < chunk; i++) {
+            unsigned bits = bytes[2 * i] | (unsigned)bytes[2 * i + 1] << 8;
+            if ((bits & 0x7f80u) == 0x7f80u) {
+                reason = "nonfinite BF16 embedding payload";
+                goto failure;
+            }
+        }
+        memcpy(out + offset * 2, bytes, chunk * 2);
+        offset += chunk;
+    }
+    return 0;
+failure:
+    if (error && capacity) {
+        snprintf(error, capacity, "Metal BF16 tensor %s: %s",
+            tensor ? tensor->name : "(invalid)", reason);
+    }
+    return -1;
+}
+
 int lunelette_metal_weights_account_configured(const lunelette_metal_weights *weights,
     lunelette_metal_strategy strategy, lunelette_metal_limits limits,
     lunelette_metal_memory *memory)
@@ -253,7 +292,11 @@ int lunelette_metal_weights_account_configured(const lunelette_metal_weights *we
         bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
                 strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
             tensor->dtype == ST_F8_E4M3;
-        uint64_t bytes = count * (compact ? 1 : sizeof(float));
+        bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
+        if (bf16_head && tensor->dtype != ST_BF16) {
+            return -1;
+        }
+        uint64_t bytes = count * (compact ? 1 : (bf16_head ? 2 : sizeof(float)));
         if (bytes > UINT64_MAX - result.weight_bytes) {
             return -1;
         }

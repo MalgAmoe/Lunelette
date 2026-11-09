@@ -32,6 +32,10 @@ int lunelette_metal_weights_load(lunelette_metal_weights *weights, size_t index,
  * Failure may partially modify out; never publish a failed destination. */
 int lunelette_metal_weights_load_raw(lunelette_metal_weights *weights, size_t index,
     unsigned char *out, size_t count, char *error, size_t capacity);
+/* Slot-zero compact embedding/head only. Exact element count, little-endian bytes;
+ * rejects nonfinite BF16. Failure may partially modify the unpublished output. */
+int lunelette_metal_weights_load_bf16_raw(lunelette_metal_weights *weights,
+    unsigned char *out, size_t count, char *error, size_t capacity);
 /* Validates every allocation size and sums before allocation/admission. */
 int lunelette_metal_weights_account_configured(const lunelette_metal_weights *weights,
     lunelette_metal_strategy strategy, lunelette_metal_limits limits,
