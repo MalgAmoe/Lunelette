@@ -1,10 +1,12 @@
-# Native service contract
+# Internal diagnostic service contract
 
-This reference describes [native.c](../../service/native.c), [session.c](../../service/session.c), [session.h](../../service/session.h), [http.c](../../service/http.c), [framing.c](../../service/framing.c) and the stateless bounded [tool grammar](../../service/tool_grammar.h). See [Metal runtime](engine.md) for runtime, model-file and memory policy; service framing and history are distinct from single-prompt CLI behavior.
+This reference describes [native.c](../../service/native.c), [session.c](../../service/session.c), [session.h](../../service/session.h), [diagnostic.c](../../service/diagnostic.c), [framing.c](../../service/framing.c) and the stateless bounded [tool grammar](../../service/tool_grammar.h). See [Metal runtime](engine.md) for runtime, model-file and memory policy; service framing and history are distinct from single-prompt CLI behavior.
+
+The public [OpenAI frontend](../guides/openai.md) has no native mutation dispatch or native NDJSON. This document describes the separate internal stdio driver using the same controller/worker/native adapter, not a second inference engine. Route spellings below identify the retained local controller adapter only; no HTTP method/path envelope is accepted on the diagnostic wire.
 
 ## Process and execution ownership
 
-The native server binds only 127.0.0.1, validates caller-supplied model/tokenizer/configuration, hashes files and loads once before readiness. There is one session, one worker and one generation, with no hidden inference queue. Startup flags, accepted profiles and omission behavior are owned by [running](../guides/running.md). Python is client tooling, not a native service dependency. Startup failures release untransferred runtime state; after initialization the worker owns all runtime calls, including reset/destroy, and shutdown joins it before session release.
+The diagnostic executable has no sockets, validates caller-supplied model/tokenizer/configuration, hashes files and loads once before readiness. There is one session, one worker and one generation, with no hidden inference queue. Startup flags, accepted profiles and omission behavior are owned by [running](../guides/running.md). Python is client tooling, not a native service dependency. Startup failures release untransferred runtime state; after initialization the worker owns all runtime calls, including reset/destroy, and shutdown joins it before session release.
 
 `/info` reports actual strategy, prefill, capacities, protocol, capabilities, model/tokenizer SHA256, build identity/dirty status, load count/duration, precision policy, named allocation bytes and a startup process-footprint sample. Validation labels and documentation paths in that metadata are published-evidence pointers, **not runtime attestation**; startup performs no numerical comparison. The legacy `numerical_validation` label describes retained reference evidence, not an active investigation or engineering blocker; [NUM-001](../development/validation.md#num-001) governs its disposition.
 
@@ -28,29 +30,33 @@ A selected token is not yet a model input: logits from the committed prefix sele
 
 [native_materialize](../../service/native.c) verifies the committed prefix and pending ID, chooses rebuild/reuse once per ingestion window, and executes at most one block per step. Rebuild resets once, then subsequent blocks append. A MORE result requests another step, not a second reset. [session.c](../../service/session.c) publishes committed progress under its mutex and checks cancellation after every step, including the final one, before token selection or checkpoint publication. A completed block can therefore count as executed work without producing a published output.
 
-Runtime callbacks remain on the worker and outside the session mutex; state/receipt publication is synchronized separately. This lets HTTP inspection/cancel intent proceed while a GPU call waits, but does not preempt that call. CPU framing still runs on the socket owner under the mutex and is not promised asynchronous latency. Keep grammar extraction separate from these synchronization and publication rules. Timing windows can contain multiple prefill/append calls; use the work-v2 call/token counters rather than interpreting timing-step counts as individual GPU API calls.
+Runtime callbacks remain on the worker and outside the session mutex; state/receipt publication is synchronized separately. This lets stdio inspection/cancel intent proceed while a GPU call waits, but does not preempt that call. CPU framing still runs on the transport owner under the mutex and is not promised asynchronous latency. Keep grammar extraction separate from these synchronization and publication rules. Timing windows can contain multiple prefill/append calls; use the work-v2 call/token counters rather than interpreting timing-step counts as individual GPU API calls.
 
-The socket owner polls a nonblocking notification pipe alongside its connections. Successful empty-to-nonempty event-queue publication wakes that poll; notifications are coalesced hints, not event payloads. The queue remains authoritative. The socket owner drains notices before checking the queue, so publication racing with poll entry remains visible without keeping a slow client's poll continuously ready. The existing 50 ms fallback and connection deadlines remain. Both pipe ends stay alive until the worker has joined; notification callbacks run under the session mutex and must not block or reenter session APIs.
+The transport owner polls a nonblocking notification pipe alongside stdin. Successful empty-to-nonempty event-queue publication wakes that poll; notifications are coalesced hints, not event payloads. The queue remains authoritative. The transport owner drains notices before checking the queue, so publication racing with poll entry remains visible without keeping a slow client's poll continuously ready. A 50 ms fallback remains; bounded output delivery prevents indefinite backpressure. Both pipe ends stay alive until the worker has joined; notification callbacks run under the session mutex and must not block or reenter session APIs.
 
-## HTTP API
+## Explicit stdio commands
 
-HTTP/1.1 requires exactly one nonempty Host and one Content-Length, **including zero-length GETs**. Transfer coding, pipelining and embedded NUL are rejected. Connections close after one response. Mutation bodies are strict flat JSON objects; unknown/duplicate keys and invalid schemas fail rather than being ignored.
+Each input line is a strict JSON object with a positive numeric transport `id`, `command`, optional numeric `session`, optional string `request`, and optional `body` (a JSON-encoded string for the existing controller schema). The only operations are `health`, `info`, `session_create`, `session_get`, `session_close`, `message`, `generate`, `request_get`, `cancel`, `reset`, `checkpoint` and `restore`. Session operations require `session`; request inspection/cancel require `request`. No method/path fields or arbitrary dispatch are accepted. Commands are bounded to 524288 bytes including newline, decoded body to 262144 bytes; controller context-specific body/string/schema limits still apply.
 
-| Method and path | Body / result |
+Replies are `{"id":1,"status":200,"stream":false,"body":{...}}`. Status numbers preserve controller admission semantics, not HTTP transport. Generation admission sets `stream:true`, followed by `{"event":{...}}` records carrying the controller request ID, distinct from the transport command ID. Replies/events share one stdout owner; stderr readiness is `{"event":"diagnostic_ready"}`. Output records are bounded to 65536 bytes, with a 2 s blocked-output deadline. EOF, broken pipe and transport failure cancel the captured generation identity before worker teardown. A 3 s teardown watchdog exits unsuccessfully if worker/runtime destruction stalls; it never cancels a worker thread or frees live runtime state. Event notices reuse the existing queue; inspection/cancel commands remain admitted during worker execution. Python serializes writes and demultiplexes on a sole reader; validation/callbacks stay on callers, with bounded queues and owned-child termination/kill deadlines.
+
+The following table preserves local adapter spellings for existing callers and state-machine documentation; these are not network routes:
+
+| Local controller operation | Schema / behavior |
 |---|---|
 | GET `/health`, `/info` | Empty body; readiness / launch metadata |
 | POST `/sessions` | `{}`; create the sole session (reject if one is active) |
 | GET `/sessions/N` | Empty body; current state, counts and complete native ledger |
 | POST `/sessions/N/messages` | `{"role":"user","content":"…"}`; frame/append input, no model execution |
-| POST `/sessions/N/generate` | `{"id":"g1","budget":32}`; admitted HTTP 200 NDJSON stream |
+| POST `/sessions/N/generate` | `{"id":"g1","budget":32}`; admitted status 200 event stream |
 | GET `/requests/ID` | Empty body; retained status, text, IDs, state, metrics and recovery metadata |
 | POST `/requests/ID/cancel` | `{}`; explicit cancel intent, not a completion receipt |
-| POST `/sessions/N/checkpoint` | `{"id":"save1"}`; asynchronous HTTP 202 control |
-| POST `/sessions/N/restore` | `{"id":"restore1","checkpoint_id":"1"}`; asynchronous HTTP 202 control |
+| POST `/sessions/N/checkpoint` | `{"id":"save1"}`; asynchronous status 202 control |
+| POST `/sessions/N/restore` | `{"id":"restore1","checkpoint_id":"1"}`; asynchronous status 202 control |
 | POST `/sessions/N/reset` | `{}`; clear session/runtime state and checkpoint |
 | DELETE `/sessions/N` | `{}`; reset and close session |
 
-Generation events are `started`, `text_delta`, then `completed`, `cancelled` or `error`. Stream text is provisional until terminal/retained-state checks; drain it promptly. HTTP inspect and explicit cancellation remain responsive during GPU execution; cancellation takes effect at worker safe boundaries. Other mutations reject busy state; a new generation also waits for the previous stream's transport delivery. Old closed sessions return 410; missing identities 404, schema errors 400, state/identity conflicts 409, capacity/framing errors 422, unsupported operations 501 and exhausted process history 503.
+Generation events are `started`, `text_delta`, then `completed`, `cancelled` or `error`. Stream text is provisional until terminal/retained-state checks; drain it promptly. Stdio inspect and explicit cancellation remain responsive during GPU execution; cancellation takes effect at worker safe boundaries. Other mutations reject busy state; a new generation also waits for the previous stream's transport delivery. Old closed sessions return 410; missing identities 404, schema errors 400, state/identity conflicts 409, capacity/framing errors 422, unsupported operations 501 and exhausted process history 503.
 
 ### State and operation matrix
 
@@ -79,13 +85,13 @@ Structured route errors contain `error`, `request_id`, `session_id`, `session_va
 
 Native decoding emits at most one complete-prefix text event per selected model ID. Incomplete UTF-8 (up to three trailing bytes) carries across partial continuations. Ordinary generated structural controls other than EOS, invalid UTF-8, embedded NUL or piece/text overflow fail explicitly with needs-reset. Native pieces are bounded to 1024 bytes. Tool-call bytes are buffered/validated under their own protocol and never authorize execution from a partial delta.
 
-Controls survive closing their admission/poll connection. Disconnect cancellation is tied to the owning generation stream and request identity; a stale socket must not cancel a later job. Exactly-full event-ring overflow still records cancellation intent even if no more event fits. Poll retained state after transport failure; no dropped delta or truncated socket response implies completion.
+Controls survive closing their admission/poll connection. Disconnect cancellation is tied to the owning generation stream and request identity; a stale transport handle must not cancel a later job. Exactly-full event-ring overflow still records cancellation intent even if no more event fits. Poll retained state after transport failure; no dropped delta or truncated transport response implies completion.
 
 ### Checkpoint/restore and recovery
 
 Controls require reuse on/off and no tools; legacy and **all tool profiles return 501**. Save requires a nonempty ready/partial token boundary without incomplete UTF-8. It first materializes all logical input, including pending output, then saves tokens, phase and logits while retaining a KV prefix boundary. It does not copy the KV buffers. One saved checkpoint is retained; a successful replacement invalidates the previous opaque decimal ID. Reset/close invalidate it.
 
-HTTP 202 is admission only: poll `/requests/ID` to completion and inspect session state/ledger. The admission response contains `id`, `operation`, `status:"running"` and the session snapshot. `checkpoint_id` is a decimal string; `"0"` means no applicable/published ID, and a failed restore record can identify its attempted target. IDs never wrap; exhaustion requires service restart. Restore does not rewind process request history, and restoring ready-after-EOS still requires new user input. ON restore recovers saved IDs/phase, committed KV and logits (`cache_restored:true`, one logit restore). OFF restore recovers IDs/phase with committed=0 and pending=0; the next generation rebuilds. Restore itself performs no prefill/append/decode in either policy.
+Status 202 is admission only: poll `/requests/ID` to completion and inspect session state/ledger. The admission response contains `id`, `operation`, `status:"running"` and the session snapshot. `checkpoint_id` is a decimal string; `"0"` means no applicable/published ID, and a failed restore record can identify its attempted target. IDs never wrap; exhaustion requires service restart. Restore does not rewind process request history, and restoring ready-after-EOS still requires new user input. ON restore recovers saved IDs/phase, committed KV and logits (`cache_restored:true`, one logit restore). OFF restore recovers IDs/phase with committed=0 and pending=0; the next generation rebuilds. Restore itself performs no prefill/append/decode in either policy.
 
 Failures are not blanket rollback: snapshot rejection after successful materialization can preserve the prior checkpoint while leaving the prefix newly committed. Pre-mutation rejection can preserve a usable phase. Runtime-invalid or mutated cancelled controls enter `needs_reset` and invalidate the checkpoint. Read terminal `session_valid`/`recovery` and state; do not retry blindly.
 
@@ -95,15 +101,15 @@ Generation cancellation, disconnect, event overflow or runtime/protocol errors e
 
 The runtime handle retains endpoint logits and a KV boundary; the native adapter separately keeps the corresponding prefix IDs; the session keeps its saved logical ledger, phase and public checkpoint ID. These are complementary records, not interchangeable snapshots. Save first reconciles pending/logical input, then creates the runtime replacement, and only publishes the session checkpoint after success and cancellation checks. Allocation rejection cannot roll back already completed materialization. The old handle is destroyed only after a replacement has been created successfully.
 
-Reuse OFF intentionally treats saved IDs as a replay recipe: restore clears runtime commitment, and the next generation recomputes. Reuse ON can retain the prefix because append-only execution has not overwritten it. Neither policy restores arbitrary stale runtime state after an execution failure. See [runtime checkpoint rationale](engine.md#why-restoring-a-boundary-can-reuse-kv), [native adapter tests](../../tests/test_service_native.c) and [checkpoint HTTP tests](../../tests/test_service_checkpoint_http.py).
+Reuse OFF intentionally treats saved IDs as a replay recipe: restore clears runtime commitment, and the next generation recomputes. Reuse ON can retain the prefix because append-only execution has not overwritten it. Neither policy restores arbitrary stale runtime state after an execution failure. See [runtime checkpoint rationale](engine.md#why-restoring-a-boundary-can-reuse-kv), [native adapter tests](../../tests/test_service_native.c) and [checkpoint stdio tests](../../tests/test_service_checkpoint_http.py).
 
 ## Bounds and measurement
 
 * Context includes all structural, input and generated IDs: C=256 or 4352. Generation budget is 1..256 and must fit the remaining logical capacity at admission; no optimistic early-EOS overbooking.
 
-* User content: 4096 UTF-8 bytes at C256, 32768 at C4352; tool results remain bounded separately. HTTP header limit 4096 bytes; body limit 8192 /262144 respectively.
+* User content: 4096 UTF-8 bytes at C256, 32768 at C4352; tool results remain bounded separately. Controller body limit 8192 / 262144 bytes respectively.
 
-* At most 16 socket clients; one generation stream. Ordinary connection/read/write deadlines are 2 seconds; native stream inactivity is 120 seconds (not a task wall budget). Event ring 16 entries, each 8192 bytes; retained generated text 4096 bytes.
+* One stdio input and one generation event stream. Output has a 2 s blocked-write deadline; Python requests retain configured request/application deadlines. Demultiplexing allows at most 16 pending commands and 128 queued events per stream. Event-ring capacity is 16 entries, each 8192 bytes; retained generated text is 4096 bytes. Public HTTP separately supports at most 16 loopback clients.
 
 * At most 256 admitted generation/control request IDs per process, no eviction; IDs are 1..64 ASCII letters/digits/underscore/hyphen, unique across reset/close. Generation stores at most 256 output IDs. Larger context does not enlarge these generation/history limits. The runtime's 24 GiB guard remains in force.
 
@@ -148,9 +154,9 @@ Each `work` attempted/committed pair counts tokens submitted to/successfully com
 
 ### Envelope and allocation bounds
 
-The service JSON profile is limited to 64 nodes including sentinel and depth 4. Decoded strings alias its owned body copy. Connections, accepted inputs and output storage are heap-owned and released on disconnect/shutdown. Full 4352-ID ledger JSON needs at most 30465 bytes; its envelope fits the 64000-byte route reply and 65536-byte transport output. Retained output remains 256 IDs and 4096 text bytes even in long context. Terminal records exclude text deltas; delta records exclude metrics, preserving the 8192-byte event bound under worst escaping. Every append checks capacity; overflow is error/cancellation, never silent completion.
+The service JSON profile is limited to 64 nodes including sentinel and depth 4. Decoded strings alias its owned body copy. The stdio driver uses fixed bounded transport buffers; parsed documents own their decoded input copies, released after command dispatch. Full 4352-ID ledger JSON needs at most 30465 bytes; its envelope fits the 64000-byte route reply and 65536-byte transport output. Retained output remains 256 IDs and 4096 text bytes even in long context. Terminal records exclude text deltas; delta records exclude metrics, preserving the 8192-byte event bound under worst escaping. Every append checks capacity; overflow is error/cancellation, never silent completion.
 
-Long tokenization, connection body growth, both ledgers, parser storage and checkpoint replacement are bounded host lifetimes charged by the runtime's additional 8 MiB long-profile allowance. That allowance is admission policy, not a measured peak or permission for arbitrary future host growth. The exact GPU geometry and guard formula are owned by [engine memory](engine.md#capacity-and-memory).
+Long tokenization, transport buffers, both ledgers, parser storage and checkpoint replacement are bounded host lifetimes charged by the runtime's additional 8 MiB long-profile allowance. That allowance is admission policy, not a measured peak or permission for arbitrary future host growth. The exact GPU geometry and guard formula are owned by [engine memory](engine.md#capacity-and-memory).
 
 ## Specialized current guides
 

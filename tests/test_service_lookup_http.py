@@ -1,4 +1,4 @@
-"""SCRIPTED native two-tool socket/client integration, not model evidence."""
+"""SCRIPTED native two-tool stdio/client integration, not model evidence."""
 import json
 from pathlib import Path
 import sys

@@ -1,4 +1,4 @@
-"""Actual checkpoint stub socket orchestration: SERVER TOKENIZER arguments."""
+"""Actual checkpoint stub stdio orchestration: SERVER TOKENIZER arguments."""
 import copy
 import json
 import subprocess
@@ -78,4 +78,4 @@ def exercise(server, tokenizer):
 if __name__ == "__main__":
     check(len(sys.argv) == 3, __doc__)
     exercise(sys.argv[1], str(Path(sys.argv[2]).resolve()))
-    print("scenario on/off socket checks passed (CPU stubs, not model validation)")
+    print("scenario on/off stdio checks passed (CPU stubs, not model validation)")

@@ -25,8 +25,8 @@ python-test:
 	$(PYTHON) -B -m unittest discover -s tests -p 'test_replay_logits.py'
 	$(PYTHON) -B -m unittest discover -s tests -p 'test_fp8_lookup.py'
 	$(PYTHON) -B -m unittest discover -s tests -p 'test_tokenizer_generate_unicode.py'
-interactive-test: $(BUILD)/test_service_server
-	$(PYTHON) -B tests/test_interactive_workload.py ./$(BUILD)/test_service_server
+interactive-test: $(BUILD)/test_service_diagnostic
+	$(PYTHON) -B tests/test_interactive_workload.py ./$(BUILD)/test_service_diagnostic
 entrypoint-test:
 	sh tests/test_entrypoints.sh
 # Optional full local workflow: GPU + stdlib Python + loopback protocol checks.
@@ -205,8 +205,9 @@ native-regression: $(BUILD)/compare_native
 endif
 
 # Model-free POSIX host foundation; never links the production inference runtime.
+SERVICE_CHAT_SOURCES = service/openai.c service/conversation.c
 SERVICE_SOURCES = service/session.c service/tool_grammar.c src/tokenizer_json.c
-SERVICE_HEADERS = service/session.h service/tool_grammar.h src/tokenizer_json.h
+SERVICE_HEADERS = service/openai.h service/conversation.h service/session.h service/tool_grammar.h src/tokenizer_json.h
 SERVICE_COMMIT = $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 SERVICE_DIRTY = $(shell test -z "$$(git status --porcelain 2>/dev/null)" && echo false || echo true)
 # Recheck on every invocation, but invalidate consumers only on content changes.
@@ -217,14 +218,14 @@ $(BUILD)/test_service_server: $(BUILD)/service-identity
 build-identity-test:
 	sh tests/test_build_identity.sh
 core-test: build-identity-test
-$(BUILD)/test_service_server: service/http.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"$(SERVICE_COMMIT)"' -DSERVICE_DIRTY='"$(SERVICE_DIRTY)"' $(LDFLAGS) service/http.c $(SERVICE_SOURCES) -o $@ -pthread
-$(BUILD)/test_service_session: tests/test_service_session.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) tests/support/session_fixture.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_session.c $(SERVICE_SOURCES) -o $@ -pthread
-$(BUILD)/test_service_transport: tests/test_service_transport.c service/http.c src/metal_plan.h $(MODEL_HEADERS) include/metal.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_transport.c $(SERVICE_SOURCES) -o $@ -pthread
-$(BUILD)/test_service_replay: tests/test_service_replay.c tests/support/session_fixture.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_replay.c $(SERVICE_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_server: service/http.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) tests/support/service_generator.h | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"$(SERVICE_COMMIT)"' -DSERVICE_DIRTY='"$(SERVICE_DIRTY)"' $(LDFLAGS) service/http.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_session: tests/test_service_session.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) tests/support/session_fixture.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_session.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_transport: tests/test_service_transport.c service/http.c src/metal_plan.h $(MODEL_HEADERS) include/metal.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) tests/support/service_generator.h tests/support/transport_syscalls.h tests/support/transport_cases.h | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_transport.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_replay: tests/test_service_replay.c tests/support/session_fixture.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_replay.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
 .PHONY: service-protocol-test service-test
 core-test: service-protocol-test
@@ -237,41 +238,42 @@ service-protocol-test: $(BUILD)/test_service_replay $(BUILD)/test_service_tools 
 	./$(BUILD)/test_service_chunks
 	./$(BUILD)/test_service_json_limits
 # Python is optional test/client tooling, not a native runtime dependency.
-service-test: service-protocol-test $(BUILD)/test_service_server $(BUILD)/test_service_transport
+service-test: service-protocol-test $(BUILD)/test_service_legacy_http $(BUILD)/test_service_transport $(BUILD)/test_service_legacy_transport
 	./$(BUILD)/test_service_transport
-	python3 tests/test_service_http.py ./$(BUILD)/test_service_server
+	./$(BUILD)/test_service_legacy_transport
+	$(PYTHON) tests/test_service_http.py ./$(BUILD)/test_service_legacy_http
 
 ifeq ($(shell uname -s),Darwin)
-$(BUILD)/lunelette-server: $(BUILD)/service-identity service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) $(METAL_OBJECTS) $(METAL_HEADERS) src/model_facts.c src/safetensors.c | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_NATIVE -DSERVICE_COMMIT='"$(SERVICE_COMMIT)"' -DSERVICE_DIRTY='"$(SERVICE_DIRTY)"' $(METAL_TARGET) $(LDFLAGS) service/http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(METAL_OBJECTS) src/model_facts.c src/safetensors.c -o $@ -pthread $(LDLIBS) $(METAL_LIBS)
+$(BUILD)/lunelette-server: $(BUILD)/service-identity service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) $(METAL_OBJECTS) $(METAL_HEADERS) src/model_facts.c src/safetensors.c $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_NATIVE -DSERVICE_COMMIT='"$(SERVICE_COMMIT)"' -DSERVICE_DIRTY='"$(SERVICE_DIRTY)"' $(METAL_TARGET) $(LDFLAGS) service/http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(METAL_OBJECTS) src/model_facts.c src/safetensors.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS) $(METAL_LIBS)
 endif
 
 $(BUILD)/test_service_framing: tests/test_service_framing.c service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) $(LDFLAGS) tests/test_service_framing.c service/framing.c $(TOKENIZER_SOURCES) -o $@ $(LDLIBS)
 
-$(BUILD)/test_service_pieces: tests/test_service_pieces.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_pieces.c $(SERVICE_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_pieces: tests/test_service_pieces.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_pieces.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
 ifeq ($(shell uname -s),Darwin)
 # Optional CPU-only native adapter test: runtime symbols are explicit test stubs.
-$(BUILD)/test_service_native: tests/test_service_native.c service/native.c service/native.h $(SERVICE_HEADERS) include/metal.h service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) tests/support/native_runtime.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_native.c service/native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ $(LDLIBS)
+$(BUILD)/test_service_native: tests/test_service_native.c service/native.c service/native.h $(SERVICE_HEADERS) include/metal.h service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) tests/support/native_runtime.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_native.c service/native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ $(LDLIBS)
 endif
 
-$(BUILD)/test_service_metrics: tests/test_service_metrics.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_metrics.c service/tool_grammar.c src/tokenizer_json.c -o $@ -pthread
+$(BUILD)/test_service_metrics: tests/test_service_metrics.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_metrics.c service/tool_grammar.c src/tokenizer_json.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
 ifeq ($(shell uname -s),Darwin)
-# Optional CPU-only native HTTP integration; tokenizer supplied by the caller.
-$(BUILD)/test_service_checkpoint_server: tests/test_service_checkpoint_server.c tests/support/native_runtime.h service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_checkpoint_server.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ -pthread $(LDLIBS)
+# Optional CPU-only native stdio integration; tokenizer supplied by the caller.
+$(BUILD)/test_service_checkpoint_server: tests/test_service_checkpoint_server.c tests/support/native_runtime.h service/diagnostic.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_checkpoint_server.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
 .PHONY: service-checkpoint-test
 service-checkpoint-test: $(BUILD)/test_service_checkpoint_server
 	@test -n "$(TOKENIZER)" || { echo 'Supply TOKENIZER=/path/to/official/tokenizer.json'; exit 1; }
 	python3 tests/test_service_checkpoint_http.py ./$(BUILD)/test_service_checkpoint_server "$(TOKENIZER)"
 
-$(BUILD)/test_service_replay_native: tests/test_service_replay_native.c tests/support/native_runtime.h service/native.c service/native.h service/framing.c $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_replay_native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ -pthread $(LDLIBS)
+$(BUILD)/test_service_replay_native: tests/test_service_replay_native.c tests/support/native_runtime.h service/native.c service/native.h service/framing.c $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_replay_native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
 
 .PHONY: workload-replay-test
 workload-replay-test: $(BUILD)/test_service_replay_native $(BUILD)/test_service_checkpoint_server
@@ -286,8 +288,8 @@ workload-scenarios-test: $(BUILD)/test_service_checkpoint_server
 endif
 
 ifeq ($(shell uname -s),Darwin)
-$(BUILD)/test_service_long_native: tests/test_service_long_native.c tests/support/native_runtime.h service/native.c service/native.h include/metal.h $(SERVICE_HEADERS) service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_long_native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ $(LDLIBS)
+$(BUILD)/test_service_long_native: tests/test_service_long_native.c tests/support/native_runtime.h service/native.c service/native.h include/metal.h $(SERVICE_HEADERS) service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_long_native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ $(LDLIBS)
 
 .PHONY: service-long-test
 service-long-test: $(BUILD)/test_service_native $(BUILD)/test_service_long_native $(BUILD)/test_service_checkpoint_server
@@ -297,20 +299,20 @@ service-long-test: $(BUILD)/test_service_native $(BUILD)/test_service_long_nativ
 	python3 tests/test_service_long_http.py ./$(BUILD)/test_service_checkpoint_server "$(TOKENIZER)"
 endif
 
-$(BUILD)/test_service_chunks: tests/test_service_chunks.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_chunks.c $(SERVICE_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_chunks: tests/test_service_chunks.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_chunks.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
-$(BUILD)/test_service_json_limits: tests/test_service_json_limits.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_json_limits.c $(SERVICE_SOURCES) -o $@ -pthread
+$(BUILD)/test_service_json_limits: tests/test_service_json_limits.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_json_limits.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
-$(BUILD)/test_service_tools: tests/test_service_tools.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools.c service/tool_grammar.c src/tokenizer_json.c -o $@ -pthread
+$(BUILD)/test_service_tools: tests/test_service_tools.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools.c service/tool_grammar.c src/tokenizer_json.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 
 $(BUILD)/test_service_tools_framing: tests/test_service_tools_framing.c service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) $(LDFLAGS) tests/test_service_tools_framing.c service/framing.c $(TOKENIZER_SOURCES) -o $@ $(LDLIBS)
 
-$(BUILD)/test_service_tools_native: tests/test_service_tools_native.c tests/support/native_runtime.h service/native.c service/native.h $(SERVICE_HEADERS) include/metal.h service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools_native.c service/native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ $(LDLIBS)
+$(BUILD)/test_service_tools_native: tests/test_service_tools_native.c tests/support/native_runtime.h service/native.c service/native.h $(SERVICE_HEADERS) include/metal.h service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools_native.c service/native.c service/framing.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ $(LDLIBS)
 
 # Optional: caller supplies an existing tokenizer and mistral_common 1.13.1 Python.
 SERVICE_TOOLS_PYTHON ?= python3
@@ -320,10 +322,10 @@ service-tools-tokenizer-test: $(BUILD)/test_service_tools_framing $(BUILD)/test_
 	./$(BUILD)/test_service_tools_native "$(TOKENIZER)"
 	$(SERVICE_TOOLS_PYTHON) tests/test_service_tools_fixture.py ./$(BUILD)/test_service_tools_framing "$(TOKENIZER)"
 
-# SCRIPTED native socket/client integration, never inference or model evidence.
+# SCRIPTED native stdio/client integration, never inference or model evidence.
 ifeq ($(shell uname -s),Darwin)
-$(BUILD)/test_service_tools_http: tests/test_service_tools_http.c tests/support/native_runtime.h service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ -pthread $(LDLIBS)
+$(BUILD)/test_service_tools_http: tests/test_service_tools_http.c tests/support/native_runtime.h service/diagnostic.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_tools_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
 service-tools-tokenizer-test: service-tools-http-test
 .PHONY: service-tools-http-test
 service-tools-http-test: $(BUILD)/test_service_tools_http
@@ -331,8 +333,8 @@ service-tools-http-test: $(BUILD)/test_service_tools_http
 	$(SERVICE_TOOLS_PYTHON) tests/test_service_tools_http.py ./$(BUILD)/test_service_tools_http "$(TOKENIZER)"
 endif
 
-$(BUILD)/test_service_lookup: tests/test_service_lookup.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) tests/support/lookup_fixture.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_lookup.c service/tool_grammar.c src/tokenizer_json.c -o $@ -pthread
+$(BUILD)/test_service_lookup: tests/test_service_lookup.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) tests/support/lookup_fixture.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_lookup.c service/tool_grammar.c src/tokenizer_json.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 service-protocol-test: service-lookup-test
 .PHONY: service-lookup-test
 service-lookup-test: $(BUILD)/test_service_lookup
@@ -345,15 +347,15 @@ service-lookup-tokenizer-test: $(BUILD)/test_service_lookup_framing
 	@test -n "$(TOKENIZER)" || { echo 'TOKENIZER path required (no downloads)'; exit 1; }
 	$(SERVICE_TOOLS_PYTHON) tests/test_service_lookup_fixture.py ./$(BUILD)/test_service_lookup_framing "$(TOKENIZER)"
 
-$(BUILD)/test_service_lookup_http: tests/test_service_lookup_http.c tests/support/native_runtime.h service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_lookup_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ -pthread $(LDLIBS)
+$(BUILD)/test_service_lookup_http: tests/test_service_lookup_http.c tests/support/native_runtime.h service/diagnostic.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_lookup_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
 service-lookup-tokenizer-test: service-lookup-http-test
 .PHONY: service-lookup-http-test
 service-lookup-http-test: $(BUILD)/test_service_lookup_http
 	$(SERVICE_TOOLS_PYTHON) tests/test_service_lookup_http.py ./$(BUILD)/test_service_lookup_http "$(TOKENIZER)"
 
-$(BUILD)/test_service_observation: tests/test_service_observation.c tests/support/lookup_fixture.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_observation.c service/tool_grammar.c src/tokenizer_json.c -o $@ -pthread
+$(BUILD)/test_service_observation: tests/test_service_observation.c tests/support/lookup_fixture.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_observation.c service/tool_grammar.c src/tokenizer_json.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread
 .PHONY: service-observation-test
 service-protocol-test: service-observation-test
 service-observation-test: $(BUILD)/test_service_observation
@@ -361,8 +363,8 @@ service-observation-test: $(BUILD)/test_service_observation
 
 $(BUILD)/test_service_observation_framing: tests/test_service_observation_framing.c service/framing.c service/framing.h $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) $(LDFLAGS) tests/test_service_observation_framing.c service/framing.c $(TOKENIZER_SOURCES) -o $@ $(LDLIBS)
-$(BUILD)/test_service_observation_http: tests/test_service_observation_http.c tests/support/native_runtime.h service/http.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h | $(BUILD)
-	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_observation_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) -o $@ -pthread $(LDLIBS)
+$(BUILD)/test_service_observation_http: tests/test_service_observation_http.c tests/support/native_runtime.h service/diagnostic.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_observation_http.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
 .PHONY: service-observation-tokenizer-test
 service-observation-tokenizer-test: $(BUILD)/test_service_observation_framing $(BUILD)/test_service_observation_http
 	@test -n "$(TOKENIZER)" || { echo 'TOKENIZER path required (no downloads)'; exit 1; }
@@ -384,3 +386,76 @@ $(BUILD)/test_tool_grammar: tests/test_tool_grammar.c service/tool_grammar.c ser
 service-protocol-test: tool-grammar-test
 tool-grammar-test: $(BUILD)/test_tool_grammar
 	./$(BUILD)/test_tool_grammar
+
+# Pure C model-free chat coverage; no Python, tokenizer assets or sockets.
+$(BUILD)/test_service_openai: tests/test_service_openai.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_openai.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+.PHONY: openai-host-test openai-socket-test
+openai-host-test: $(BUILD)/test_service_openai
+	./$(BUILD)/test_service_openai
+service-protocol-test: openai-host-test
+openai-socket-test: $(BUILD)/test_service_server
+	$(PYTHON) -B tests/test_service_openai_http.py ./$(BUILD)/test_service_server
+
+$(BUILD)/test_service_conversation_fixture: tests/test_service_conversation_fixture.c $(SERVICE_CHAT_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) $(LDFLAGS) tests/test_service_conversation_fixture.c $(SERVICE_CHAT_SOURCES) $(TOKENIZER_SOURCES) -o $@ $(LDLIBS)
+.PHONY: openai-tokenizer-test openai-sdk-test
+openai-tokenizer-test: $(BUILD)/test_service_conversation_fixture
+	@test -n "$(TOKENIZER)" || { echo 'SKIP: explicit TOKENIZER required (not a pass)'; exit 77; }
+	$(PYTHON) -B tests/test_service_conversation_fixture.py ./$(BUILD)/test_service_conversation_fixture "$(TOKENIZER)"
+openai-sdk-test: $(BUILD)/test_service_server
+	$(PYTHON) -B tests/test_service_openai_sdk.py ./$(BUILD)/test_service_server
+
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/test_service_openai_native: tests/test_service_openai_native.c tests/support/native_runtime.h service/native.c service/native.h service/framing.c service/framing.h include/metal.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_openai_native.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
+.PHONY: openai-native-stub-test
+openai-native-stub-test: $(BUILD)/test_service_openai_native
+	@test -n "$(TOKENIZER)" || { echo 'SKIP: explicit TOKENIZER required (not a pass)'; exit 77; }
+	./$(BUILD)/test_service_openai_native "$(TOKENIZER)"
+endif
+
+# Optional installed JS SDK only; never a dependency of host-test.
+NODE ?= node
+.PHONY: openai-js-sdk-test
+openai-js-sdk-test: $(BUILD)/test_service_server
+	$(NODE) tests/test_openai_sdk.mjs ./$(BUILD)/test_service_server
+.PHONY: openai-js-client-test
+openai-js-client-test:
+	$(NODE) tests/test_openai_client.mjs
+
+# Internal diagnostic stdio driver: never a public network service.
+$(BUILD)/test_service_diagnostic: service/diagnostic.c tests/support/service_generator.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) service/diagnostic.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/lunelette-diagnostic: $(BUILD)/service-identity service/diagnostic.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) $(METAL_OBJECTS) $(METAL_HEADERS) src/model_facts.c src/safetensors.c $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -Wno-deprecated-declarations -DSERVICE_NATIVE -DSERVICE_COMMIT='"$(SERVICE_COMMIT)"' -DSERVICE_DIRTY='"$(SERVICE_DIRTY)"' $(METAL_TARGET) $(LDFLAGS) service/diagnostic.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(METAL_OBJECTS) src/model_facts.c src/safetensors.c $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS) $(METAL_LIBS)
+
+endif
+
+$(BUILD)/test_service_legacy_http: tests/support/native_http_fixture.c $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) tests/support/service_generator.h | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/support/native_http_fixture.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+
+$(BUILD)/test_service_legacy_transport: tests/test_service_legacy_transport.c tests/support/native_http_fixture.c src/metal_plan.h $(MODEL_HEADERS) include/metal.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) tests/support/service_generator.h tests/support/transport_syscalls.h tests/support/transport_cases.h | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_legacy_transport.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread
+
+.PHONY: diagnostic
+diagnostic: $(BUILD)/lunelette-diagnostic
+
+.PHONY: diagnostic-test
+diagnostic-test: $(BUILD)/test_service_diagnostic $(BUILD)/test_service_diagnostic_stall
+	$(PYTHON) -B tests/test_service_diagnostic.py ./$(BUILD)/test_service_diagnostic ./$(BUILD)/test_service_diagnostic_stall
+
+# Explicit legacy-only coverage for the retained HTTP framing/bounds fixture.
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/test_service_checkpoint_legacy_server: tests/test_service_checkpoint_legacy_server.c tests/support/native_runtime.h tests/support/native_http_fixture.c service/native.c service/native.h service/framing.c service/framing.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(TOKENIZER_SOURCES) $(TOKENIZER_HEADERS) $(GENERATION_SOURCES) $(GENERATION_HEADERS) include/metal.h $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_checkpoint_legacy_server.c service/native.c service/framing.c service/session.c service/tool_grammar.c $(TOKENIZER_SOURCES) $(GENERATION_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread $(LDLIBS)
+.PHONY: service-long-legacy-http-test
+service-long-legacy-http-test: $(BUILD)/test_service_checkpoint_legacy_server
+	@test -n "$(TOKENIZER)" || { echo 'TOKENIZER path required (no downloads)'; exit 1; }
+	$(PYTHON) tests/test_service_long_legacy_http.py ./$(BUILD)/test_service_checkpoint_legacy_server "$(TOKENIZER)"
+endif
+
+$(BUILD)/test_service_diagnostic_stall: tests/test_service_diagnostic_stall.c service/diagnostic.c tests/support/service_generator.h $(SERVICE_SOURCES) $(SERVICE_HEADERS) $(SERVICE_CHAT_SOURCES) | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc -Iservice $(CFLAGS) -DSERVICE_COMMIT='"test"' -DSERVICE_DIRTY='"true"' $(LDFLAGS) tests/test_service_diagnostic_stall.c $(SERVICE_SOURCES) $(SERVICE_CHAT_SOURCES) -o $@ -pthread

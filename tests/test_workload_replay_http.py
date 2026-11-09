@@ -1,4 +1,4 @@
-"""Actual native stub/HTTP/client capture: SERVER TOKENIZER; no real weights."""
+"""Actual native stub/stdio/client capture: SERVER TOKENIZER; no real weights."""
 import copy
 import json
 from pathlib import Path
@@ -63,7 +63,7 @@ def main():
             capture_output=True, text=True, timeout=30)
         check(result.returncode == 0 and json.loads(result.stdout)['match'], result.stderr)
     print('native stub replay ON/OFF: eight full vectors each, forced non-greedy IDs, '
-          'CLI/socket/checkpoint/capture verified (not model validation)')
+          'CLI/stdio/checkpoint/capture verified (not model validation)')
 
 
 if __name__ == '__main__':

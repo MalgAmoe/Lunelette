@@ -5,13 +5,14 @@ Start with the [quickstart](../README.md). These pages describe the supported en
 ## Run it
 
 - [Build and run](guides/running.md): required assets, CLI/server flags, defaults and storage/context choices.
-- [Interactive client](guides/interactive.md): persistent NDJSON commands, bounds, cancellation and cleanup.
+- [OpenAI text Chat Completions](guides/openai.md): public frontend, exact greedy/history subset, migration and optional checks.
+- [Interactive client](guides/interactive.md): internal stdio diagnostic commands, bounds, cancellation and cleanup.
 - [Workloads and scoring](guides/workloads.md): scenario versions, operations, repetitions and protocol versus task success.
 
 ## Understand it
 
 - [Engine](reference/engine.md): model architecture, weight formats, arithmetic, memory and C ownership.
-- [Service](reference/service.md): HTTP, framing, state, checkpoints, cancellation and metric definitions.
+- [Service](reference/service.md): internal stdio, framing, state, checkpoints, cancellation and metric definitions.
 - [Fixed tools](reference/tools.md): native tool framing, calculator, frozen-document lookup and recorded observations.
 - [Tokenizer](reference/tokenizer.md): Tekken API, heap-based BPE, byte/token bounds and Unicode provenance.
 

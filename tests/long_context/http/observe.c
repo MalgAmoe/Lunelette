@@ -147,7 +147,7 @@ static int observed_route(service_session *s, const char *method, const char *pa
 #define service_init observed_init
 #define service_route observed_route
 #define main forwarded_http_main
-#include "http.c"
+#include "../../support/native_http_fixture.c"
 #undef main
 int main(int argc, char **argv)
 {

@@ -1,9 +1,11 @@
 # Interactive client
 
+This is internal diagnostic tooling over explicit stdio commands, not an ordinary chat client or an HTTP listener. Use `make diagnostic` for the native executable; no port or API selector is accepted. See [public chat](openai.md) for ordinary clients.
+
 `tools/interactive_workload.py` is a persistent diagnostic NDJSON client of the existing service, not a new inference engine or a quality/numerical acceptance check. It starts and owns exactly one child, retains one session across turns, and never retries a command. No shell, arbitrary tool execution, downloads or Python model are involved.
 
 ```sh
-python3 tools/interactive_workload.py --server build/lunelette-server \
+python3 tools/interactive_workload.py --server build/lunelette-diagnostic \
   --native-model models/model.safetensors --native-tokenizer models/tekken.json \
   --output evidence/interactive-001 --seconds 300 --total-budget 1024
 ```
@@ -13,10 +15,10 @@ Use your actual service executable and checkpoint/tokenizer paths. Native defaul
 For model-free protocol testing only:
 
 ```sh
-python3 tools/interactive_workload.py --server build/test_service_server \
+python3 tools/interactive_workload.py --server build/test_service_diagnostic \
   --test-only --output evidence/protocol-001
-python3 tests/test_interactive_workload.py ./build/test_service_server
-python3 -O tests/test_interactive_workload.py ./build/test_service_server
+python3 tests/test_interactive_workload.py ./build/test_service_diagnostic
+python3 -O tests/test_interactive_workload.py ./build/test_service_diagnostic
 ```
 
 ## Wire protocol

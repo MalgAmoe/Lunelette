@@ -5,7 +5,7 @@ is owned; callers own scenario policy, scoring and command-line configuration.
 """
 import copy
 import contextlib
-import http.client
+import diagnostic_transport
 import json
 import os
 from pathlib import Path
@@ -70,17 +70,34 @@ class Service:
             if config_text is not None:
                 with (self.output / "config.json").open("x") as config_file:
                     config_file.write(config_text)
-            arguments = [str(Path(executable).resolve()), "--port", "0"]
+            arguments = [str(Path(executable).resolve())]
             arguments += native_args if self.native else ["--tick-ms", str(tick_ms)]
             if evaluation_mode == "controlled_replay":
                 self.replay_path = self.output.resolve() / "replay-logits.bin"
                 arguments += ["--evaluation-mode", "controlled-replay", "--replay-logits", str(self.replay_path)]
-            self.process = subprocess.Popen(arguments,
-                                            stdout=self.stderr if log_bytes is None else subprocess.PIPE,
-                                            stderr=subprocess.PIPE if log_bytes is None else subprocess.STDOUT)
-            if log_bytes is not None:
-                self.process.stderr = self.process.stdout
+            self.process = subprocess.Popen(arguments, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.transport = diagnostic_transport.Transport(self.process)
+            self.transport.start_writes()
         except BaseException as error:
+            # A transport setup failure after spawn still owns a live child.
+            child = getattr(self, "process", None)
+            if child is not None:
+                try:
+                    if child.poll() is None:
+                        child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=3)
+                finally:
+                    transport = getattr(self, "transport", None)
+                    if transport is not None:
+                        transport.reader.join(timeout=3)
+                    for stream in (child.stdin, child.stdout, child.stderr):
+                        if stream is not None:
+                            stream.close()
             try:
                 self.record("failure", phase="startup", error=repr(error))
             except Exception:
@@ -92,7 +109,7 @@ class Service:
                     except Exception:
                         pass
             raise
-        self.port = None
+        self.ready = False
         self.stderr_thread = None
         self.stderr_error = None
         self.stderr_stop = threading.Event()
@@ -102,7 +119,7 @@ class Service:
             if absolute_deadline is not None:
                 deadline = min(deadline, absolute_deadline)
             startup_bytes = 0
-            while self.port is None:
+            while not self.ready:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([self.process.stderr], [], [], remaining)[0]:
                     raise TimeoutError("no startup announcement")
@@ -125,11 +142,10 @@ class Service:
                     if not self.native:
                         raise
                 else:
-                    if announcement.get("event") == "listening":
-                        self.port = announcement["port"]
-            if self.native or log_bytes is not None:
-                self.stderr_thread = threading.Thread(target=self.drain_stderr, daemon=True)
-                self.stderr_thread.start()
+                    if announcement.get("event") == "diagnostic_ready":
+                        self.ready = True
+            self.stderr_thread = threading.Thread(target=self.drain_stderr, daemon=True)
+            self.stderr_thread.start()
             health = self.request("GET", "/health")[1]
             info = self.request("GET", "/info")[1]
             if self.native:
@@ -217,8 +233,7 @@ class Service:
         return seconds
 
     def connect(self):
-        return http.client.HTTPConnection("127.0.0.1", self.port,
-                                          timeout=self.bounded_timeout(4))
+        return self.transport.connection(self.bounded_timeout(4))
 
     def request(self, method, path, body=None):
         connection = self.connect()
@@ -431,7 +446,13 @@ class Service:
                 raise workload_scenarios.DeadlineExceeded("generation deadline exceeded") from error
             raise
         finally:
-            connection.close()
+            foreground_error = sys.exc_info()[1]
+            try:
+                connection.close()
+            except BaseException as cleanup_error:
+                if foreground_error is None:
+                    raise
+                self.record("failure", phase="stream_cleanup", error=repr(cleanup_error))
 
     def control(self, session, operation, identity, saved=None):
         return workload_scenarios.control(self, session, operation, identity, saved)
@@ -450,8 +471,7 @@ class Service:
             if self.process.poll() is None:
                 self.process.terminate()
             try:
-                self.process.wait(timeout=3 if getattr(self, "log_bytes", None) is not None
-                                  else (120 if getattr(self, "native", False) else 3))
+                self.process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 failed = True
                 self.process.kill()
@@ -479,12 +499,16 @@ class Service:
                             failed = True
                             break
                 self.process.stderr.close()
+            if hasattr(self, "transport"):
+                self.transport.reader.join(timeout=3)
+                if self.transport.reader.is_alive():
+                    failed = True
             evidence("shutdown", returncode=self.process.returncode)
             if self.process.returncode != 0:
                 evidence("failure", error="owned child exited unsuccessfully")
         finally:
             # Evidence failures must never prevent closing the remaining resources.
-            for stream in (self.process.stderr, self.stderr, self.log):
+            for stream in (self.process.stdin, self.process.stdout, self.process.stderr, self.stderr, self.log):
                 if stream is not None:
                     try:
                         stream.close()

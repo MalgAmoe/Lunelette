@@ -16,7 +16,7 @@ fi
 grep "test_\*workload\*\.py" "$scratch/python" >/dev/null
 grep 'test_replay_logits.py' "$scratch/python" >/dev/null
 grep 'test_fp8_lookup.py' "$scratch/python" >/dev/null
-grep "tests/test_interactive_workload.py ./$build/test_service_server" "$scratch/interactive" >/dev/null
+grep "tests/test_interactive_workload.py ./$build/test_service_diagnostic" "$scratch/interactive" >/dev/null
 case $(uname -s) in
 Darwin)
     make -n -B BUILD="$build" server >"$scratch/server"

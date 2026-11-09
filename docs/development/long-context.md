@@ -32,9 +32,9 @@ The seven-cell comparison is intentionally narrow: every probe uses capacity C=4
 
 Both builders delegate shader embedding to Make and use `tests/long_context/build_command.py` for owned build process groups. Timeout/cancellation waits for no live group writers before returning, so a killed Make cannot leave its helper modifying output later. Existing headers are preserved on failed publication. [Build-path tests](testing.md#choose-the-execution-boundary-explicitly) cover relative/absolute helper paths, publication, delayed-writer teardown, fast exits and signal-mask cleanup without GPU/model execution.
 
-## HTTP suite
+## Legacy HTTP compatibility suite
 
-The optional entrypoint is `tools/long_context_http.py`. It uses the fixed driver/provider schedule, not a second inference implementation or supervisor. Only `D-256-mps-compact-fp8-arithmetic` is executable: capacity 4352, chunk 256, prefix reuse on. There are no prerequisite jobs, retries/resume, implicit model locations, downloads or installations. It is schedule/state/work diagnostic coverage, not numerical or task-quality approval.
+The optional compatibility entrypoint is `tools/long_context_http.py`, retained only for the frozen HTTP driver. It builds a test-only native HTTP fixture, not the public server or a current diagnostic transport. Current interactive/workload/tool diagnostics use the stdio executable instead. It uses the fixed driver/provider schedule, not a second inference implementation or supervisor. Only `D-256-mps-compact-fp8-arithmetic` is executable: capacity 4352, chunk 256, prefix reuse on. There are no prerequisite jobs, retries/resume, implicit model locations, downloads or installations. It is schedule/state/work diagnostic coverage, not numerical or task-quality approval.
 
 ### Explicit commands
 
@@ -80,7 +80,7 @@ Original helper/fixture hashes are retained in `tests/long_context/http/original
 
 ### Observation and build
 
-The observation-only translation unit includes **current** native.c/http.c and forwards the same four native operations. `native_service.length`, `pending`, `pending_position`, `recompute_length`, `checkpoint` and `runtime` still have the required meaning in current `native_materialize`/`native_restore`. The wrapper captures cursor/pending/recompute before the native caller updates those fields; restore receipts remain separate. Request attribution uses the active session history entry during its worker's operation. Idle memory reads occur under the session lock only when neither job nor reset_job is active. No routing/computation body is replaced.
+The observation-only translation unit includes **current** native.c and the test-only `tests/support/native_http_fixture.c` and forwards the same four native operations. `native_service.length`, `pending`, `pending_position`, `recompute_length`, `checkpoint` and `runtime` still have the required meaning in current `native_materialize`/`native_restore`. The wrapper captures cursor/pending/recompute before the native caller updates those fields; restore receipts remain separate. Request attribution uses the active session history entry during its worker's operation. Idle memory reads occur under the session lock only when neither job nor reset_job is active. No routing/computation body is replaced.
 
 Each forwarded call scans all 131,072 logits. A failed/nonfinite operation aborts affected validation; only failure writes an exclusive full FP32 vector. The observer preserves the original named memory fields and physical-footprint method; allocator guard details remain explicitly unavailable, not inferred. Argument checks occur before observation creation or model/tokenizer access. Only the fixed HTTP profile is admitted, and every argument must be explicit.
 

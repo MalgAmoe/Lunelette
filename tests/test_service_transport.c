@@ -10,65 +10,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 
-static int interrupt_read, interrupt_write, fail_pipe;
-static unsigned fcntl_calls, fail_fcntl_at;
-static int owned_pipe[2];
-static ssize_t injected_read(int fd, void *buffer, size_t size)
-{
-    if (interrupt_read) {
-        interrupt_read = 0;
-        errno = EINTR;
-        return -1;
-    }
-    return read(fd, buffer, size);
-}
-static ssize_t injected_write(int fd, const void *buffer, size_t size)
-{
-    if (interrupt_write) {
-        interrupt_write = 0;
-        errno = EINTR;
-        return -1;
-    }
-    return write(fd, buffer, size);
-}
-static int injected_pipe(int descriptors[2])
-{
-    if (fail_pipe) {
-        errno = EMFILE;
-        return -1;
-    }
-    int result = pipe(descriptors);
-    if (!result) {
-        owned_pipe[0] = descriptors[0];
-        owned_pipe[1] = descriptors[1];
-    }
-    return result;
-}
-static int injected_fcntl(int fd, int command, ...)
-{
-    if (++fcntl_calls == fail_fcntl_at) {
-        errno = EIO;
-        return -1;
-    }
-    int argument = 0;
-    if (command == F_SETFD || command == F_SETFL) {
-        va_list args;
-        va_start(args, command);
-        argument = va_arg(args, int);
-        va_end(args);
-    }
-    return fcntl(fd, command, argument);
-}
-
-static unsigned poll_calls;
-static int injected_poll(struct pollfd *fds, nfds_t count, int timeout)
-{
-    (void)fds;
-    (void)count;
-    (void)timeout;
-    errno = ++poll_calls == 1 ? EINTR : EINVAL;
-    return -1;
-}
+#include "support/transport_syscalls.h"
 
 #define read injected_read
 #define write injected_write
@@ -85,244 +27,77 @@ static int injected_poll(struct pollfd *fds, nfds_t count, int timeout)
 #undef fcntl
 #include "metal_plan.h"
 
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+#include "support/transport_cases.h"
 
-typedef struct {
-    pthread_mutex_t lock;
-    pthread_cond_t wake;
-    int entered, fd;
-} poll_probe;
-static void *wait_notice(void *context)
+/* No sockets: hold a completed chat's actual serialized transport bytes to
+ * prove admission stays busy until close/abandonment releases the lease. */
+static void chat_drain_tests(void)
 {
-    poll_probe *probe = context;
-    pthread_mutex_lock(&probe->lock);
-    probe->entered = 1;
-    pthread_cond_signal(&probe->wake);
-    pthread_mutex_unlock(&probe->lock);
-    struct pollfd ready = {probe->fd, POLLIN, 0};
-    CHECK(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
-    return NULL;
-}
-static void wakeup_tests(void)
-{
-    int fds[2];
-    CHECK(notice_open(fds));
-    for (unsigned i = 0; i < 2; i++) {
-        int flags = fcntl(fds[i], F_GETFL);
-        CHECK(flags >= 0 && (flags & O_NONBLOCK));
-        flags = fcntl(fds[i], F_GETFD);
-        CHECK(flags >= 0 && (flags & FD_CLOEXEC));
-    }
-    struct pollfd ready = {fds[0], POLLIN, 0};
-    errno = EDOM;
-    notice_drain(fds[0]); /* Empty/EAGAIN is harmless and preserves errno. */
-    CHECK(errno == EDOM);
-    CHECK(poll(&ready, 1, 0) == 0);
-    interrupt_write = 1;
-    notice_write(&fds[1]); /* Arrival before poll must remain readable. */
-    CHECK(errno == EDOM);
-    CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
-    CHECK(!interrupt_write);
-    interrupt_read = 1;
-    notice_drain(fds[0]);
-    CHECK(!interrupt_read && errno == EDOM);
-    CHECK(poll(&ready, 1, 0) == 0);
-    char bytes[1024] = {0};
-    while (write(fds[1], bytes, sizeof(bytes)) > 0) {}
-    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
-    errno = EDOM;
-    notice_write(&fds[1]); /* Full pipe cannot block or lose readability. */
-    CHECK(errno == EDOM);
-    CHECK(poll(&ready, 1, 0) == 1);
-    notice_drain(fds[0]);
-    CHECK(poll(&ready, 1, 0) == 0);
-
-    /* Rendezvous permits either ordering of write and kernel poll entry; it
-     * does not prove both occurred or assert a scheduler-dependent duration. */
-    poll_probe probe = {.fd = fds[0]};
-    CHECK(!pthread_mutex_init(&probe.lock, NULL));
-    CHECK(!pthread_cond_init(&probe.wake, NULL));
-    pthread_t waiter;
-    CHECK(!pthread_create(&waiter, NULL, wait_notice, &probe));
-    pthread_mutex_lock(&probe.lock);
-    while (!probe.entered) {
-        pthread_cond_wait(&probe.wake, &probe.lock);
-    }
-    pthread_mutex_unlock(&probe.lock);
-    notice_write(&fds[1]);
-    CHECK(!pthread_join(waiter, NULL));
-    notice_drain(fds[0]);
-    CHECK(poll(&ready, 1, 0) == 0);
-    CHECK(!pthread_cond_destroy(&probe.wake));
-    CHECK(!pthread_mutex_destroy(&probe.lock));
-
     service_session *s = calloc(1, sizeof(*s));
+    CHECK(s);
     fixture_generator fixture = {0};
-    service_generator generator = {.context = &fixture, .next = fixture_next,
-        .materialize = fixture_materialize, .reset = fixture_reset, .destroy = fixture_destroy};
-    CHECK(s && service_init(s, generator));
-    /* Attach to a pending queue, then detach while the context is still alive. */
-    pthread_mutex_lock(&s->lock);
-    s->count = 1;
-    strcpy(s->events[0], "pending");
-    pthread_mutex_unlock(&s->lock);
-    service_set_event_notice(s, notice_write, &fds[1]);
-    CHECK(poll(&ready, 1, 0) == 1);
-    notice_drain(fds[0]);
-    char event[SERVICE_EVENT_BYTES];
-    CHECK(service_event(s, event) && !strcmp(event, "pending"));
-    CHECK(!service_event(s, event));
-    service_set_event_notice(s, NULL, NULL);
-    service_destroy(s); /* Join before closing either end. */
+    service_generator g = {.context = &fixture, .next = fixture_next,
+        .materialize = fixture_materialize, .reset = fixture_reset, .destroy = fixture_destroy,
+        .chat_frame = fixture_chat_frame, .chat_reset = fixture_chat_reset};
+    CHECK(service_init(s, g));
+    const char body[] = "{\"model\":\"ministral-3-3b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    for (unsigned mode = 0; mode < 2; mode++) {
+        connection *c = calloc(1, sizeof(*c));
+        CHECK(c);
+        c->fd = open("/dev/null", O_WRONLY);
+        CHECK(c->fd >= 0);
+        c->input = malloc(1);
+        CHECK(c->input);
+        c->chat = 1;
+        c->chat_stream = (int)mode;
+        c->chat_usage = 1;
+        service_chat_input input;
+        CHECK(service_openai_parse(body, strlen(body), 0, &input) == 200);
+        CHECK(service_chat_submit(s, &input, c->request_id, &c->created) == 200);
+        for (unsigned i = 0; i < 3000 && !c->closing; i++) {
+            c->sent = c->output_length = 0;
+            chat_pump(c, s);
+            struct timespec delay = {0, 1000000};
+            nanosleep(&delay, NULL);
+        }
+        CHECK(c->closing && c->output_length && c->sent == 0);
+        CHECK(strstr(c->output, mode ? "data: [DONE]" : "chat.completion"));
+        CHECK(service_openai_parse(body, strlen(body), 0, &input) == 200);
+        char other[65];
+        uint64_t created;
+        CHECK(service_chat_submit(s, &input, other, &created) == 429);
+        tj_free(&input.document);
+        if (mode) {
+            /* A post-header failure must not masquerade as a successful DONE. */
+            pthread_mutex_lock(&s->lock);
+            CHECK(!s->job && !s->count);
+            service_chat_event *e = &s->chat->events[s->head];
+            memset(e, 0, sizeof(*e));
+            e->type = 4;
+            e->status = 500;
+            strcpy(e->reason, "event_queue_overflow");
+            s->count = 1;
+            pthread_mutex_unlock(&s->lock);
+            c->closing = 0;
+            c->sent = c->output_length = 0;
+            CHECK(chat_pump(c, s));
+            CHECK(c->closing && strstr(c->output, "event_queue_overflow"));
+            CHECK(!strstr(c->output, "[DONE]"));
+        }
+        close_connection(c, s);
+        CHECK(!s->chat);
+        free(c);
+    }
+    service_destroy(s);
     free(s);
-    close(fds[0]);
-    close(fds[1]);
-}
-
-static void startup_failure_tests(void)
-{
-    int fds[2];
-    fail_pipe = 1;
-    CHECK(!notice_open(fds) && errno == EMFILE);
-    CHECK(fds[0] == -1 && fds[1] == -1);
-    fail_pipe = 0;
-    /* Four configuration calls per end: fail each owned-descriptor stage. */
-    for (unsigned stage = 1; stage <= 8; stage++) {
-        fcntl_calls = 0;
-        fail_fcntl_at = stage;
-        CHECK(!notice_open(fds) && errno == EIO);
-        CHECK(fds[0] == -1 && fds[1] == -1);
-        for (unsigned i = 0; i < 2; i++) {
-            errno = 0;
-            CHECK(fcntl(owned_pipe[i], F_GETFD) == -1 && errno == EBADF);
-        }
-    }
-    fail_fcntl_at = 0;
-}
-
-/* Component readiness test, not execution of the HTTP connection poll loop. */
-static void blocked_output_test(void)
-{
-    int sockets[2], notices[2];
-    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
-    CHECK(nonblocking(sockets[0]) && nonblocking(sockets[1]));
-    CHECK(notice_open(notices));
-    char bytes[4096] = {0};
-    size_t sent = 0;
-    ssize_t length;
-    while ((length = write(sockets[0], bytes, sizeof(bytes))) > 0) {
-        sent += (size_t)length;
-    }
-    CHECK(sent && length == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
-    service_session *s = calloc(1, sizeof(*s));
-    fixture_generator fixture = {0};
-    service_generator generator = {.context = &fixture, .next = fixture_next,
-        .materialize = fixture_materialize, .reset = fixture_reset, .destroy = fixture_destroy};
-    CHECK(s && service_init(s, generator));
-    service_set_event_notice(s, notice_write, &notices[1]);
-    char reply[8192];
-    int stream;
-    CHECK(service_route(s, "POST", "/sessions", "{}", 2,
-        reply, sizeof(reply), &stream) == 200);
-    const char *body = "{\"id\":\"blocked-output\",\"budget\":10}";
-    CHECK(service_route(s, "POST", "/sessions/1/generate", body, strlen(body),
-        reply, sizeof(reply), &stream) == 200);
-    int done = 0;
-    struct timespec delay = {0, 1000000};
-    for (unsigned tries = 0; tries < 3000; tries++) {
-        pthread_mutex_lock(&s->lock);
-        done = !s->job;
-        pthread_mutex_unlock(&s->lock);
-        if (done) {
-            break;
-        }
-        nanosleep(&delay, NULL);
-    }
-    CHECK(done);
-    pthread_mutex_lock(&s->lock);
-    CHECK(s->count >= 3 && s->count < 16);
-    pthread_mutex_unlock(&s->lock);
-    struct pollfd ready[2] = {{sockets[0], POLLOUT, 0}, {notices[0], POLLIN, 0}};
-    CHECK(poll(ready, 2, 0) == 1 && (ready[1].revents & POLLIN));
-    notice_drain(notices[0]);
-    /* Pending service events must not keep the drained notice readable. */
-    for (unsigned i = 0; i < 32; i++) {
-        CHECK(poll(ready, 2, 0) == 0);
-        CHECK(!ready[0].revents && !ready[1].revents);
-    }
-    size_t received = 0;
-    while ((length = read(sockets[1], bytes, sizeof(bytes))) > 0) {
-        received += (size_t)length;
-    }
-    CHECK(received == sent && length == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
-    CHECK(poll(ready, 2, 0) == 1 && (ready[0].revents & POLLOUT));
-    char event[SERVICE_EVENT_BYTES], text[64] = "";
-    unsigned started = 0, terminal = 0;
-    while (service_event(s, event)) {
-        CHECK(!terminal);
-        if (strstr(event, "\"event\":\"started\"")) {
-            started++;
-        } else if (strstr(event, "\"event\":\"text_delta\"")) {
-            tj_document document;
-            CHECK(tj_read_memory_limits(event, strlen(event), &document,
-                8192, 4096, TJ_MAX_NODES, 32));
-            unsigned field = tj_field(&document, 1, "text");
-            size_t old = strlen(text);
-            CHECK(field && old + document.nodes[field].length < sizeof(text));
-            memcpy(text + old, document.nodes[field].text, document.nodes[field].length);
-            text[old + document.nodes[field].length] = 0;
-            tj_free(&document);
-        } else {
-            CHECK(strstr(event, "\"event\":\"completed\""));
-            terminal++;
-        }
-    }
-    CHECK(started == 1 && terminal == 1 && !strcmp(text, "A€😀Z"));
-    CHECK(service_route(s, "GET", "/requests/blocked-output", "", 0,
-        reply, sizeof(reply), &stream) == 200);
-    CHECK(strstr(reply, "\"status\":\"completed\"") && strstr(reply, "\"state\":\"ready\""));
-    service_destroy(s); /* Callback descriptor and fixture survive worker join. */
-    free(s);
-    CHECK(!close(sockets[0]) && !close(sockets[1]));
-    CHECK(!close(notices[0]) && !close(notices[1]));
 }
 
 int main(void)
 {
+    chat_drain_tests();
     startup_failure_tests();
     wakeup_tests();
     blocked_output_test();
-    /* Closing a terminal/old stream cannot target a newly admitted job. */
-    service_session *session = calloc(1, sizeof(*session));
-    if (!session || pthread_mutex_init(&session->lock, NULL)) {
-        return 1;
-    }
-    int sockets[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
-        return 1;
-    }
-    session->job = 1;
-    strcpy(session->history[0].id, "new-control");
-    strcpy(session->history[0].operation, "checkpoint");
-    connection old = {.fd = sockets[0], .streaming = 1};
-    strcpy(old.request_id, "old-generation");
-    close_connection(&old, session);
-    close(sockets[1]);
-    if (session->cancel) {
-        return 1;
-    }
-    strcpy(session->history[0].operation, "generate");
-    strcpy(session->history[0].id, "new-generation");
-    service_disconnect_request(session, "old-generation");
-    if (session->cancel) {
-        return 1;
-    }
-    service_disconnect_request(session, "new-generation");
-    if (!session->cancel || strcmp(session->history[0].cancel_source, "disconnect")) {
-        return 1;
-    }
-    pthread_mutex_destroy(&session->lock);
-    free(session);
     char *arguments[] = {"test_service_server", "--port", "0", NULL};
     int status = service_http_main(3, arguments);
     if (status != 1 || poll_calls != 2) {
@@ -335,7 +110,11 @@ int main(void)
     /* Also charge conservative padded bounds for native-tool history/controller
      * fields; the guard and its allowance remain unchanged. */
     size_t tool_control_allowance = SERVICE_IDS * (size_t)32 + 128;
-    size_t incremental_host = tool_control_allowance + CLIENTS * (size_t)(262144 - BODY_LIMIT) +
+    /* Chat adds one reclaimable job, a larger bounded parser, normalization
+     * scratch and per-connection retained JSON text. Still within the same guard. */
+    size_t chat_allowance = sizeof(service_chat_job) + 4096 * sizeof(tj_node) +
+        32769 + sizeof(service_chat_input) + CLIENTS * (size_t)4097;
+    size_t incremental_host = chat_allowance + tool_control_allowance + CLIENTS * (size_t)(262144 - BODY_LIMIT) +
         2293792 + 262145 + 2 * 34816 + 4 * (4352 - 256) * sizeof(unsigned) +
         100000 + 1048576;
     metal_allocation_plan plan;

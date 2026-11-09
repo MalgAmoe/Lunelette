@@ -1,4 +1,4 @@
-"""SCRIPTED actual-socket integration; not inference or model-quality evidence."""
+"""SCRIPTED actual-stdio integration; not inference or model-quality evidence."""
 from pathlib import Path
 import sys
 import tempfile

@@ -221,52 +221,33 @@ class TransportBounds(unittest.TestCase):
             self.assertEqual(execute.call_count, 1)
 
     def test_trickling_body_obeys_application_deadline(self):
-        import socket
-        import threading
+        import subprocess
         import time
+        from diagnostic_transport import Transport
         from workload_client import Service
         from workload_scenarios import DeadlineExceeded
-        listener = socket.socket()
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        listener.settimeout(1)
-        stop = threading.Event()
-        errors = []
-
-        def serve():
-            try:
-                connection, _ = listener.accept()
-                with connection:
-                    connection.settimeout(1)
-                    connection.recv(4096)
-                    body = b'{"value":"' + b'x' * 128 + b'"}'
-                    connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' +
-                                       str(len(body)).encode() + b'\r\n\r\n')
-                    for byte in body:
-                        if stop.is_set():
-                            break
-                        connection.sendall(bytes([byte]))
-                        stop.wait(.01)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as error:
-                errors.append(error)
-
+        script = ('import sys,time\n'
+                  'sys.stdin.readline()\n'
+                  'for byte in b\'{"id":1,"status":200,"stream":false,"body":{} }\\n\':\n'
+                  ' sys.stdout.buffer.write(bytes([byte]));sys.stdout.flush();time.sleep(.02)\n')
+        child = subprocess.Popen([sys.executable, '-u', '-c', script],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        transport = Transport(child)
+        transport.start_writes()
         service = Service.__new__(Service)
-        service.port = listener.getsockname()[1]
+        service.transport = transport
         service.record = lambda *a, **k: None
         service.absolute_deadline = time.monotonic() + .12
-        worker = threading.Thread(target=serve)
-        worker.start()
         try:
             with self.assertRaises(DeadlineExceeded):
-                service.request('GET', '/probe')
+                service.request('GET', '/health')
         finally:
-            stop.set()
-            worker.join(2)
-            listener.close()
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(errors, [])
+            child.kill()
+            child.wait(timeout=3)
+            transport.reader.join(timeout=3)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+        self.assertFalse(transport.reader.is_alive())
 
     def test_final_body_read_may_close_socket(self):
         from workload_client import Service

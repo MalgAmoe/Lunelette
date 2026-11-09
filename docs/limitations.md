@@ -14,7 +14,7 @@ Lunelette is an **operational diagnostic test system**, not a production-ready o
 | Concurrency | One session/worker/job, bounded HTTP clients and explicit busy rejection | Batching, simultaneous inference, hidden job queue |
 | Checkpoints | Plain chat, explicit reuse on/off, in-process boundary and endpoint logits | Tool-mode checkpoints, durable sessions, arbitrary stale-state rollback |
 | Tools | Fixed calculator, frozen stock lookup and recorded observations | Arbitrary plugins, shell/network execution, live sensors, parallel tool calls |
-| Deployment | Loopback diagnostic service and optional local clients | OpenAI compatibility, remote/authenticated deployment, UI, vector database or embedded agent framework |
+| Deployment | Loopback public [text Chat Completions](guides/openai.md); separate internal stdio diagnostics, optional local clients | Full OpenAI API coverage, remote/authenticated deployment, UI, vector database or embedded agent framework |
 
 Defaults, C enum-zero compatibility and comparator exceptions are documented in [running](guides/running.md). Device support is a runtime admission condition, not proof of validation on every supported device or memory size. Development evidence used Apple M5/32 GiB. No automatic fallback or guard weakening is permitted.
 

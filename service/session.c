@@ -165,9 +165,22 @@ static void tool_metadata(const service_request *r, char *output, size_t size)
     }
 }
 
+static service_request *active_request(service_session *s)
+{
+    return s->chat ? &s->chat->request : &s->history[s->active];
+}
+
+static void chat_free_locked(service_session *s)
+{
+    tj_free(&s->chat->input.document);
+    free(s->chat);
+    s->chat = NULL;
+    s->head = s->count = 0;
+}
+
 static void cancel_locked(service_session *s, const char *source)
 {
-    service_request *r = &s->history[s->active];
+    service_request *r = active_request(s);
     if (!s->cancel && s->job) {
         r->cancel_received_ms = milliseconds();
         strcpy(r->cancel_source, source);
@@ -293,7 +306,25 @@ static void event_locked(service_session *s, const char *type, const char *text,
         return;
     }
     unsigned slot = (s->head + s->count) % SERVICE_EVENTS;
-    service_request *r = &s->history[s->active];
+    service_request *r = active_request(s);
+    if (s->chat) {
+        service_chat_event *e = &s->chat->events[slot];
+        memset(e, 0, sizeof(*e));
+        e->type = !strcmp(type, "started") ? 1 : !strcmp(type, "text_delta") ? 2 :
+            !strcmp(type, "completed") ? 3 : 4;
+        e->status = e->type == 4 ? 500 : 200;
+        e->prompt = r->prompt;
+        e->generated = r->generated;
+        snprintf(e->text, sizeof(e->text), "%s", text);
+        snprintf(e->reason, sizeof(e->reason), "%s", reason);
+        s->count++;
+        if (s->count == 1 && s->event_notice) {
+            int saved_errno = errno;
+            s->event_notice(s->event_notice_context);
+            errno = saved_errno;
+        }
+        return;
+    }
     char measured[SERVICE_METRIC_BYTES] = "null", tool[256], replay[256];
     replay_metadata(r, replay, sizeof(replay));
     tool_metadata(r, tool, sizeof(tool));
@@ -513,10 +544,45 @@ static void *worker(void *context)
             pthread_cond_broadcast(&s->wake);
             continue;
         }
-        service_request *r = &s->history[s->active];
+        service_request *r = active_request(s);
         if (strcmp(r->operation, "generate")) {
             control_job(s, r);
             continue;
+        }
+        if (s->chat) {
+            unsigned framed[SERVICE_CONTEXT_MAX], count = context_capacity(s);
+            pthread_mutex_unlock(&s->lock);
+            int ok = s->generator.chat_frame && s->generator.chat_frame(
+                s->generator.context, &s->chat->input.conversation, framed, &count);
+            pthread_mutex_lock(&s->lock);
+            unsigned remaining = ok && count < context_capacity(s) ? context_capacity(s) - count : 0;
+            unsigned requested = s->chat->input.budget;
+            if (!remaining || (requested && requested > remaining) || s->cancel || s->stop) {
+                event_locked(s, "error", "", s->cancel || s->stop ? "cancelled" : "invalid_prompt_budget");
+                s->chat->events[s->head].status = s->cancel || s->stop ? 500 : 400;
+                s->job = 0;
+                if (s->chat->abandoned) {
+                    chat_free_locked(s);
+                }
+                continue;
+            }
+            pthread_mutex_unlock(&s->lock);
+            ok = s->generator.chat_reset && s->generator.chat_reset(s->generator.context);
+            pthread_mutex_lock(&s->lock);
+            if (!ok || s->cancel || s->stop) {
+                strcpy(s->state, "needs_reset");
+                event_locked(s, "error", "", !ok ? "reset_failure" : "cancelled");
+                s->job = 0;
+                if (s->chat->abandoned) {
+                    chat_free_locked(s);
+                }
+                continue;
+            }
+            memcpy(s->tokens, framed, count * sizeof(*framed));
+            s->logical = count;
+            s->committed = s->pending = s->utf8_length = 0;
+            s->budget = requested ? requested : remaining < 256 ? remaining : 256;
+            strcpy(s->state, "ready");
         }
         unsigned budget = s->budget;
         unsigned tool_phase = 0; /* 1 name, 2 arguments; partial calls require reset. */
@@ -697,7 +763,7 @@ static void *worker(void *context)
                 quote_text(raw, escaped);
                 memcpy(r->text + old, raw, complete + 1);
                 if (!tool_phase) {
-                    event_locked(s, "text_delta", escaped, "none");
+                    event_locked(s, "text_delta", s->chat ? raw : escaped, "none");
                 }
             }
         }
@@ -710,6 +776,14 @@ static void *worker(void *context)
         if (s->cancel || s->stop) {
             terminal = "cancelled";
             reason = "cancelled";
+        }
+        if (s->chat && !strcmp(r->cancel_source, "overflow")) {
+            terminal = "error";
+            reason = "event_queue_overflow";
+        }
+        if (s->chat && s->utf8_length && !strcmp(terminal, "completed")) {
+            terminal = "error";
+            reason = "incomplete_utf8";
         }
         if (tool_phase && !strcmp(reason, "budget")) {
             terminal = "error";
@@ -754,6 +828,12 @@ static void *worker(void *context)
         }
         event_locked(s, terminal, "", reason);
         s->job = 0;
+        if (s->chat && s->chat->abandoned) {
+            chat_free_locked(s);
+        }
+    }
+    if (s->chat) {
+        chat_free_locked(s);
     }
     pthread_mutex_unlock(&s->lock);
     s->generator.reset(s->generator.context);
@@ -763,6 +843,9 @@ static void *worker(void *context)
 
 int service_init(service_session *s, service_generator generator)
 {
+    if (!!generator.chat_frame != !!generator.chat_reset) {
+        return 0;
+    }
     if ((generator.replay_next && (generator.native_tools || !generator.next ||
          !generator.frame || !generator.piece || generator.eos != 2 ||
          !generator.materialize || !generator.reset || !generator.destroy)) ||
@@ -810,8 +893,8 @@ void service_destroy(service_session *s)
 void service_disconnect_request(service_session *s, const char *id)
 {
     pthread_mutex_lock(&s->lock);
-    if (s->job && !strcmp(s->history[s->active].operation, "generate") &&
-        !strcmp(s->history[s->active].id, id)) {
+    if (s->job && !strcmp(active_request(s)->operation, "generate") &&
+        !strcmp(active_request(s)->id, id)) {
         cancel_locked(s, "disconnect");
     }
     pthread_mutex_unlock(&s->lock);
@@ -833,7 +916,7 @@ void service_set_event_notice(service_session *s, void (*notice)(void *), void *
 int service_event(service_session *s, char *event)
 {
     pthread_mutex_lock(&s->lock);
-    int result = s->count != 0;
+    int result = !s->chat && s->count != 0;
     if (result) {
         strcpy(event, s->events[s->head]);
         s->head = (s->head + 1) % SERVICE_EVENTS;
@@ -936,6 +1019,11 @@ int service_route(service_session *s, const char *method, const char *path,
                  "\"numerical_validation\":\"not_applicable_test_generator\","
                  "\"loading_duration_ms\":0,\"memory_bytes\":null,\"test_only\":true,\"performance_evidence\":false,"
                  "\"build_commit\":\"%s\",\"build_dirty\":%s}", SERVICE_COMMIT, SERVICE_DIRTY);
+        goto done;
+    }
+    if (s->chat) {
+        status = 409;
+        error = "busy_chat_lease";
         goto done;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/sessions")) {
@@ -1416,4 +1504,63 @@ done:
     tj_free(&d);
     pthread_mutex_unlock(&s->lock);
     return status;
+}
+
+int service_chat_submit(service_session *s, service_chat_input *input, char id[65], uint64_t *created)
+{
+    pthread_mutex_lock(&s->lock);
+    int status = 200;
+    if (s->job || s->reset_job || s->chat || s->count || s->stop) {
+        status = 429;
+    } else if (!s->generator.chat_frame || !s->generator.chat_reset ||
+               s->generator.native_tools || s->generator.replay_next || s->chat_serial == UINT64_MAX) {
+        status = 500;
+    } else {
+        service_chat_job *job = calloc(1, sizeof(*job));
+        if (!job) {
+            status = 500;
+        } else {
+            job->input = *input;
+            memset(input, 0, sizeof(*input));
+            job->created = (uint64_t)time(NULL);
+            snprintf(job->request.id, sizeof(job->request.id), "chatcmpl-%llu-%llu",
+                     (unsigned long long)job->created, (unsigned long long)++s->chat_serial);
+            strcpy(job->request.operation, "generate");
+            strcpy(id, job->request.id);
+            *created = job->created;
+            s->chat = job;
+            s->cancel = 0;
+            s->job = 1;
+            pthread_cond_signal(&s->wake);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return status;
+}
+
+int service_chat_poll(service_session *s, const char *id, service_chat_event *event)
+{
+    pthread_mutex_lock(&s->lock);
+    int result = s->chat && !strcmp(s->chat->request.id, id) && s->count;
+    if (result) {
+        *event = s->chat->events[s->head];
+        s->head = (s->head + 1) % SERVICE_EVENTS;
+        s->count--;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return result;
+}
+
+void service_chat_release(service_session *s, const char *id)
+{
+    pthread_mutex_lock(&s->lock);
+    if (s->chat && !strcmp(s->chat->request.id, id)) {
+        if (s->job) {
+            s->chat->abandoned = 1;
+            cancel_locked(s, "disconnect");
+        } else {
+            chat_free_locked(s);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
 }

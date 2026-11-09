@@ -1,4 +1,4 @@
-"""Bounded scripted native/session/HTTP test: no inference or client scenario changes."""
+"""Bounded scripted native/session/stdio test: no inference or client scenario changes."""
 import json
 from pathlib import Path
 import sys

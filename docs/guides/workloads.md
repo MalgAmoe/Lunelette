@@ -1,5 +1,7 @@
 # Workload scenarios
 
+This is internal diagnostic tooling over explicit stdio commands, not an ordinary chat client or an HTTP listener. Use `make diagnostic` for the native executable; no port or API selector is accepted. See [public chat](openai.md) for ordinary clients.
+
 `tools/real_workload.py` retains version-1 scenarios and adds version 2 for explicit prefix policy, bounded repetitions and native checkpoint/restore recipes. These are client controls over the existing service API; they do not change the engine, KV format, memory guard or default context/strategy/reuse policy.
 
 ## Version 2
@@ -31,7 +33,7 @@ The process/model is loaded **once**. Each repetition starts a fresh session and
 
 ```sh
 python3 tools/real_workload.py \
-  --server build/lunelette-server \
+  --server build/lunelette-diagnostic \
   --scenario tools/scenarios/checkpoint-repeat-v2.json \
   --output results/checkpoint-on-01 \
   --native-model models/Ministral-3-3B-Instruct-2512-FP8/model.safetensors \
@@ -123,18 +125,18 @@ Each task check retains request ID, expected/actual text, `completed_turn` and `
 The recorded-reading inputs are explicitly synthetic, not live sensor data: (pump-A 84, pump-B 72), (pump-A 70, pump-B 75), (pump-A 81, pump-B 89). Each asks for the hottest device, integer temperature and ALERT at temperature >=80, otherwise OK, with nothing else. Expected outputs are exactly `pump-A 84 ALERT`, `pump-B 75 OK`, `pump-B 89 ALERT`. Resets prevent reliance on prior answers or partial output. This is not an observation-tool call or representative arrival-rate benchmark. Exact full prompts remain in the versioned scenario file.
 
 ```sh
-python3 tools/real_workload.py --server build/lunelette-server \
+python3 tools/real_workload.py --server build/lunelette-diagnostic \
   --native-model models/Ministral-3-3B-Instruct-2512-FP8/model.safetensors \
   --native-tokenizer models/tekken.json \
   --scenario tools/scenarios/recorded-sensors-v1.json \
   --output results/readings-001
 
 # Explicit model-free protocol launch; no native arguments:
-python3 tools/real_workload.py --server build/test_service_server \
+python3 tools/real_workload.py --server build/test_service_diagnostic \
   --scenario tools/scenarios/partial-v1.json --output results/partial-001
 ```
 
-The protocol executable is built with `make build/test_service_server`; it is not an inference engine. Its `test-ledger-v1` / `raw-synthetic-bytes-v1` input IDs are UTF-8 bytes without model delimiters. Output IDs `[65,226,130,172,240,159,152,128,90,256]` encode `A€😀Z` then synthetic EOS 256, not native EOS 2. Context is 256 byte tokens; pending output and incomplete UTF-8 span continuations. It cannot establish official framing/tokenization, model quality, numerical correctness or performance.
+The protocol executable is built with `make build/test_service_diagnostic`; it is not an inference engine. Its `test-ledger-v1` / `raw-synthetic-bytes-v1` input IDs are UTF-8 bytes without model delimiters. Output IDs `[65,226,130,172,240,159,152,128,90,256]` encode `A€😀Z` then synthetic EOS 256, not native EOS 2. Context is 256 byte tokens; pending output and incomplete UTF-8 span continuations. It cannot establish official framing/tokenization, model quality, numerical correctness or performance.
 
 ## Launch, timing and retained results
 

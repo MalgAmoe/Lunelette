@@ -243,7 +243,7 @@ def run(service, scenario):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", required=True)
+    parser.add_argument("--server", required=True, help="internal diagnostic stdio executable (not the public HTTP server)")
     parser.add_argument("--scenario", required=True)
     parser.add_argument("--output", required=True, help="new directory, never overwritten")
     parser.add_argument("--native-prefix-reuse", choices=["legacy", "on", "off"])

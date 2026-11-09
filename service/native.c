@@ -88,7 +88,7 @@ static void native_work(void *context, service_work *work)
     memset(&n->work, 0, sizeof(n->work));
 }
 
-static void native_reset(void *context)
+static int native_chat_reset(void *context)
 {
     native_service *n = context;
     char error[512];
@@ -101,7 +101,29 @@ static void native_reset(void *context)
     n->pending = 0;
     if (lunelette_metal_reset(n->runtime, error, sizeof(error))) {
         fprintf(stderr, "reset: %s\n", error);
+        return 0;
     }
+    return 1;
+}
+
+static void native_reset(void *context)
+{
+    (void)native_chat_reset(context);
+}
+
+static int native_chat_encode(void *context, const unsigned char *text, size_t length,
+                              unsigned **ids, size_t *count)
+{
+    native_service *n = context;
+    char error[512];
+    return lunelette_tokenizer_encode_with_limit(n->tokenizer, text, length,
+        n->capacity > 256 ? 32768 : 4096, ids, count, error, sizeof(error));
+}
+
+static int native_chat_frame(void *context, const service_conversation *conversation,
+                             unsigned *ids, unsigned *count)
+{
+    return service_conversation_frame(conversation, native_chat_encode, context, ids, count);
 }
 
 static void native_destroy(void *context)
@@ -628,6 +650,7 @@ int service_native_open(int argc, char **argv, service_generator *generator, uns
         .context = n, .next = native_next,
         .replay_next = evaluation ? native_replay_next : NULL,
         .materialize = native_materialize,
+        .chat_frame = native_chat_frame, .chat_reset = native_chat_reset,
         .reset = native_reset, .destroy = native_destroy, .frame = native_frame,
         .native_tools = tools, .tool_frame = tools ? native_tool_frame : NULL,
         .piece = native_piece, .eos = 2, .info = n->info, .prefix_reuse = policy,

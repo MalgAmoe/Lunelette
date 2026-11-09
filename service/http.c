@@ -20,7 +20,10 @@
 #define HEADER_LIMIT 4096
 #define BODY_LIMIT 8192
 typedef struct {
-    int fd, streaming, closing, parsed;
+    int fd, closing, parsed;
+    int chat, chat_stream, chat_usage, chat_headers;
+    uint64_t created;
+    char chat_text[4097];
     char request_id[65];
     size_t received, header, body, sent, output_length;
     double deadline;
@@ -29,6 +32,7 @@ typedef struct {
     char output[65536];
 } connection;
 static volatile sig_atomic_t stopping;
+
 static void signal_stop(int number)
 {
     (void)number;
@@ -88,37 +92,32 @@ static void notice_drain(int fd)
 }
 static void close_connection(connection *c, service_session *s)
 {
-    if (c->streaming) {
-        service_disconnect_request(s, c->request_id);
+    if (c->chat) {
+        service_chat_release(s, c->request_id);
     }
     close(c->fd);
     free(c->input);
     memset(c, 0, sizeof(*c));
     c->fd = -1;
 }
-static void response(connection *c, int status, const char *body, int streaming)
+static void response(connection *c, int status, const char *body)
 {
-    c->streaming = streaming;
-    c->closing = !streaming;
+    c->closing = 1;
     c->sent = 0;
-    if (streaming) {
-        c->output_length = (size_t)snprintf(c->output, sizeof(c->output),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n");
-    } else {
-        c->output_length = (size_t)snprintf(c->output, sizeof(c->output),
-            "HTTP/1.1 %d Result\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
-            "Connection: close\r\n\r\n%s", status, strlen(body), body);
-    }
+    c->output_length = (size_t)snprintf(c->output, sizeof(c->output),
+        "HTTP/1.1 %d Result\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+        "Connection: close\r\n\r\n%s", status, strlen(body), body);
     c->deadline = now() + 2.0;
 }
 static void bad_request(service_session *session, connection *c)
 {
     char reply[512];
-    service_transport_error(session, "invalid_http", reply, sizeof(reply));
-    response(c, 400, reply, 0);
+    (void)session;
+    service_openai_error(reply, sizeof(reply), "Invalid HTTP request", "invalid_http");
+    response(c, 400, reply);
 }
-/* Parse only complete bounded headers. Content-Length is required for every
- * request, including zero-length GET. Reject transfer coding and pipelining. */
+/* Parse only complete bounded headers. GET may omit Content-Length; all other
+ * requests require it. Reject transfer coding, ambiguous lengths and pipelining. */
 static int headers(connection *c, char *method, char *path)
 {
     char *end = strstr(c->input, "\r\n\r\n");
@@ -193,75 +192,107 @@ static int headers(connection *c, char *method, char *path)
         }
         p = next + 2;
     }
-    return hosts == 1 && lengths == 1 ? 1 : -1;
+    return hosts == 1 && (lengths == 1 || !strcmp(method, "GET")) ? 1 : -1;
 }
 
-/* Test generator: fixed raw pieces split every byte of A€😀Z, then EOS.
- * materialized prefix is checked byte-for-byte on every append. */
-#ifndef SERVICE_NATIVE
-typedef struct {
-    unsigned prefix[256], length, position, delay_ms, emitted;
-    int has_pending;
-} fixture_generator;
-static int fixture_materialize(void *context, const unsigned *tokens, unsigned length)
+/* Consume typed events even for buffered JSON; never parse native NDJSON. */
+static int chat_pump(connection *c, service_session *s)
 {
-    fixture_generator *f = context;
-    if (length < f->length || memcmp(f->prefix, tokens, f->length * sizeof(*tokens))) {
+    service_chat_event e;
+    if (!service_chat_poll(s, c->request_id, &e)) {
         return 0;
     }
-    unsigned appended = f->length;
-    if (f->has_pending) {
-        if (length <= appended || tokens[appended] != f->emitted ||
-            (f->emitted != 256 && length != appended + 1)) {
-            return 0;
+    if (e.type == 4) {
+        char error[512];
+        service_openai_error(error, sizeof(error), e.reason,
+            e.status == 400 ? "invalid_request" : "execution_error");
+        if (!c->chat_headers) {
+            response(c, e.status, error);
+        } else {
+            c->output_length = (size_t)snprintf(c->output, sizeof(c->output), "data: %s\n\n", error);
+            c->closing = 1;
         }
-        appended++;
+        return 1;
     }
-    for (unsigned i = appended; i < length; i++) {
-        if (tokens[i] > 255) {
-            return 0;
+    if (!c->chat_stream) {
+        if (e.type == 2) {
+            size_t old = strlen(c->chat_text), length = strlen(e.text);
+            if (length > sizeof(c->chat_text) - old - 1) {
+                service_openai_error(c->output, sizeof(c->output), "result overflow", "result_overflow");
+                char error[512];
+                strcpy(error, c->output);
+                response(c, 500, error);
+                return 1;
+            }
+            memcpy(c->chat_text + old, e.text, length + 1);
+        } else if (e.type == 3) {
+            char body[30000];
+            strcpy(e.text, c->chat_text);
+            if (!service_openai_render(body, sizeof(body), c->request_id, c->created, &e, 0, 1)) {
+                service_openai_error(body, sizeof(body), "serialization overflow", "result_overflow");
+                response(c, 500, body);
+            } else {
+                response(c, 200, body);
+            }
         }
+        return 1;
     }
-    memcpy(f->prefix, tokens, length * sizeof(*tokens));
-    f->length = length;
-    f->has_pending = 0;
+    size_t prefix = 0;
+    if (!c->chat_headers) {
+        prefix = (size_t)snprintf(c->output, sizeof(c->output),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        c->chat_headers = 1;
+    }
+    if (!service_openai_render(c->output + prefix, sizeof(c->output) - prefix,
+                               c->request_id, c->created, &e, 1, 0)) {
+        goto serialization_error;
+    }
+    c->output_length = strlen(c->output);
+    if (e.type == 3) {
+        if (c->chat_usage) {
+            e.type = 5;
+            if (!service_openai_render(c->output + c->output_length,
+                    sizeof(c->output) - c->output_length, c->request_id, c->created, &e, 1, 1)) {
+                goto serialization_error;
+            }
+            c->output_length = strlen(c->output);
+        }
+        if (sizeof("data: [DONE]\n\n") > sizeof(c->output) - c->output_length) {
+            goto serialization_error;
+        }
+        strcpy(c->output + c->output_length, "data: [DONE]\n\n");
+        c->output_length += strlen("data: [DONE]\n\n");
+        c->closing = 1;
+    }
     return 1;
-}
-static int fixture_next(void *context)
-{
-    fixture_generator *f = context;
-    static const unsigned row[] = {'A', 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 'Z', 256};
-    struct timespec delay = {0, (long)f->delay_ms * 1000000};
-    if (f->delay_ms == 1000) {
-        delay.tv_sec = 1;
-        delay.tv_nsec = 0;
+serialization_error: {
+        char error[512];
+        service_openai_error(error, sizeof(error), "Serialization overflow", "result_overflow");
+        snprintf(c->output + prefix, sizeof(c->output) - prefix, "data: %s\n\n", error);
+        c->output_length = strlen(c->output);
+        c->closing = 1;
+        return 1;
     }
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
-    if (f->has_pending) {
-        return -1;
-    }
-    f->emitted = row[f->position++ % (sizeof(row) / sizeof(row[0]))];
-    f->has_pending = 1;
-    return (int)f->emitted;
 }
-static void fixture_reset(void *context)
-{
-    fixture_generator *f = context;
-    f->length = f->position = 0;
-    f->has_pending = 0;
-}
-static void fixture_destroy(void *context)
-{
-    (void)context;
-}
+
+#ifndef SERVICE_NATIVE
+#include "../tests/support/service_generator.h"
 #endif
 int main(int argc, char **argv)
 {
     unsigned port = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--api") || !strcmp(argv[i], "--tools") ||
+            !strcmp(argv[i], "--evaluation-mode") || !strcmp(argv[i], "--replay-logits") ||
+            !strcmp(argv[i], "--prefix-reuse")) {
+            fprintf(stderr, "obsolete API selector or diagnostic-only flag\n");
+            return 2;
+        }
+    }
 #ifdef SERVICE_NATIVE
     service_generator generator = {0};
     if (!service_native_open(argc, argv, &generator, &port)) {
-        fprintf(stderr, "native service requires explicit --model --tokenizer --strategy resident-fp32|compact-fp8-arithmetic|compact-fp8-lookup --prefill mps|custom --port N; optional --context 256|4352 --prefill-chunk 256|128 (128 requires4352) --tools calculator-v13|investigation-v13|observation-v13; startup failed\n");
+        fprintf(stderr, "native service requires explicit --model --tokenizer --strategy resident-fp32|compact-fp8-arithmetic|compact-fp8-lookup --prefill mps|custom --port N; optional --context 256|4352 --prefill-chunk 256|128 (128 requires4352); startup failed\n");
         return 2;
     }
 #else
@@ -324,7 +355,8 @@ int main(int argc, char **argv)
 #ifndef SERVICE_NATIVE
     fixture_generator fixture = {.delay_ms = delay};
     service_generator generator = {.context = &fixture, .next = fixture_next,
-        .materialize = fixture_materialize, .reset = fixture_reset, .destroy = fixture_destroy};
+        .materialize = fixture_materialize, .reset = fixture_reset, .destroy = fixture_destroy,
+        .chat_frame = fixture_chat_frame, .chat_reset = fixture_chat_reset};
 #endif
     service_session *session = calloc(1, sizeof(*session));
     if (!session || !service_init(session, generator)) {
@@ -360,27 +392,26 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < CLIENTS; i++) {
         clients[i].fd = -1;
     }
-    int stream_owner = -1;
     int exit_status = 0;
     while (!stopping) {
         /* Drain BEFORE checking the queue. An arrival after that check leaves
          * a readable byte for poll, including arrivals just before sleeping.
          * Do not retain readability when a slow client's output is full. */
         notice_drain(notices[0]);
+        int immediate = 0;
         struct pollfd polls[CLIENTS + 2] = {{listener, POLLIN, 0}};
         polls[CLIENTS + 1] = (struct pollfd){notices[0], POLLIN, 0};
         for (unsigned i = 0; i < CLIENTS; i++) {
             connection *c = &clients[i];
-            if (c->fd >= 0 && c->streaming && c->sent == c->output_length) {
+            if (c->fd >= 0 && c->chat && !c->closing && c->sent == c->output_length) {
                 c->sent = c->output_length = 0;
-                if (service_event(session, c->output)) {
-                    c->output_length = strlen(c->output);
-                    if (strstr(c->output, "\"event\":\"completed\"") ||
-                        strstr(c->output, "\"event\":\"cancelled\"") ||
-                        strstr(c->output, "\"event\":\"error\"")) {
-                        c->closing = 1;
-                    }
+                /* Buffered JSON still consumes the authoritative queue promptly.
+                 * A notice is coalesced, not one notification per queued event. */
+                unsigned drained = 0;
+                while (!c->closing && !c->output_length && drained < SERVICE_EVENTS && chat_pump(c, session)) {
+                    drained++;
                 }
+                immediate = drained == SERVICE_EVENTS;
             }
             polls[i + 1].fd = c->fd;
             polls[i + 1].events = POLLIN;
@@ -388,7 +419,7 @@ int main(int argc, char **argv)
                 polls[i + 1].events |= POLLOUT;
             }
         }
-        int result = poll(polls, CLIENTS + 2, 50);
+        int result = poll(polls, CLIENTS + 2, immediate ? 0 : 50);
         if (result < 0) {
             if (errno == EINTR) {
                 continue;
@@ -429,7 +460,7 @@ int main(int argc, char **argv)
                                  c->input_limit - c->received, 0);
                 if (n <= 0) {
                     dead = n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
-                } else if (c->parsed || c->streaming) {
+                } else if (c->parsed || c->chat) {
                     dead = 1;
                 } else {
                     c->received += (size_t)n;
@@ -445,27 +476,70 @@ int main(int argc, char **argv)
                             bad_request(session, c);
                         } else {
                             char reply[64000];
-                            int stream;
                             /* A completed stream must finish transport delivery before
                              * another generation can consume the shared event ring. */
                             int status;
-                            if (stream_owner >= 0 && strstr(path, "/generate")) {
-                                status = 409;
-                                stream = 0;
-                                service_transport_error(session, "busy_stream", reply, sizeof(reply));
-                            } else {
-                                status = service_route(session, method, path,
-                                    c->input + c->header, c->body, reply, sizeof(reply), &stream);
-                            }
-                            response(c, status, reply, stream);
-                            if (stream && session->generator.info) {
-                                c->deadline = now() + 120.0;
-                            }
-                            if (stream) {
+                            if (!strcmp(method, "GET") && !strcmp(path, "/v1/models") && !c->body) {
+                                status = 200;
+                                snprintf(reply, sizeof(reply), "%s", service_openai_models());
+                            } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions")) {
+                                service_chat_input input;
+                                status = service_openai_parse(c->input + c->header, c->body,
+                                    session->generator.context_capacity > 256, &input);
+                                if (status == 200) {
+                                    c->chat_stream = input.stream;
+                                    c->chat_usage = input.usage;
+                                    status = service_chat_submit(session, &input, c->request_id, &c->created);
+                                    if (status == 200) {
+                                        c->chat = 1;
+                                    }
+                                }
+                                if (status == 400 || status == 404) {
+                                    service_openai_input_error(reply, sizeof(reply), &input, status);
+                                } else if (status != 200) {
+                                    service_openai_error(reply, sizeof(reply),
+                                        status == 429 ? "Worker busy; retry after response release" : "Admission failed",
+                                        status == 429 ? "busy" : "execution_error");
+                                }
+                                tj_free(&input.document);
+                            } else if ((strcmp(method, "GET") ||
+                                       (strcmp(path, "/health") && strcmp(path, "/info")))) {
+                                status = 404;
+                                service_openai_error(reply, sizeof(reply), "Unknown route", "not_found");
+                            } else if (!strcmp(path, "/health") && !c->body) {
+                                status = 200;
                                 pthread_mutex_lock(&session->lock);
-                                strcpy(c->request_id, session->history[session->active].id);
+                                snprintf(reply, sizeof(reply),
+                                    "{\"api\":\"openai\",\"model_loaded\":%s,\"runtime_ready\":%s,"
+                                    "\"worker_busy\":%s,\"requires_reset\":%s,\"test_only\":%s}",
+                                    session->generator.info ? "true" : "false",
+                                    session->generator.info && strcmp(session->state, "needs_reset") ? "true" : "false",
+                                    session->chat ? "true" : "false",
+                                    !strcmp(session->state, "needs_reset") ? "true" : "false",
+                                    session->generator.info ? "false" : "true");
                                 pthread_mutex_unlock(&session->lock);
-                                stream_owner = (int)i;
+                            } else if (!strcmp(path, "/info") && !strcmp(method, "GET") && !c->body) {
+                                status = 200;
+                                snprintf(reply, sizeof(reply),
+                                    "{\"api\":\"openai\",\"model\":\"%s\",\"greedy_only\":true,"
+                                    "\"temperature_default\":0,\"stateless_chat\":true,\"native_mutation_routes\":false,"
+                                    "\"model_loaded\":%s,\"context_capacity\":%u,\"max_completion_tokens\":256,"
+                                    "\"max_output_bytes\":4096,\"test_only\":%s,\"runtime\":%s}",
+                                    SERVICE_OPENAI_MODEL, session->generator.info ? "true" : "false",
+                                    session->generator.context_capacity ? session->generator.context_capacity : 256,
+                                    session->generator.info ? "false" : "true",
+                                    session->generator.info ? session->generator.info : "null");
+                            } else if (c->body) {
+                                status = 400;
+                                service_openai_error(reply, sizeof(reply), "Unexpected GET body", "invalid_http");
+                            } else {
+                                status = 404;
+                                service_openai_error(reply, sizeof(reply), "Unknown route", "not_found");
+                            }
+                            if (c->chat) {
+                                c->deadline = now() + 120.0;
+                            } else {
+                                response(c, status, reply);
                             }
                         }
                     }
@@ -475,7 +549,7 @@ int main(int argc, char **argv)
                 ssize_t n = send(c->fd, c->output + c->sent, c->output_length - c->sent, 0);
                 if (n > 0) {
                     c->sent += (size_t)n;
-                    c->deadline = now() + (c->streaming && session->generator.info ? 120.0 : 2.0);
+                    c->deadline = now() + (c->chat ? 120.0 : 2.0);
                 } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                     dead = 1;
                 }
@@ -486,9 +560,6 @@ int main(int argc, char **argv)
             }
             if (dead) {
                 close_connection(c, session);
-                if (stream_owner == (int)i) {
-                    stream_owner = -1;
-                }
             }
         }
     }

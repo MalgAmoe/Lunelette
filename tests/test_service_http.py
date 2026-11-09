@@ -13,7 +13,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import real_workload
 import workload_client
-from workload_client import Service
+sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
+from legacy_http_client import Service
 from real_workload import load_scenario, run
 
 

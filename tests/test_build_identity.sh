@@ -7,6 +7,8 @@ trap 'exit 1' HUP INT TERM
 mkdir "$fixture/repo" "$fixture/bin"
 cp Makefile "$fixture/repo/"
 cp -R src include service "$fixture/repo/"
+mkdir -p "$fixture/repo/tests/support"
+cp tests/support/service_generator.h "$fixture/repo/tests/support/"
 mkdir "$fixture/repo/tools"
 cp tools/update_service_identity.sh "$fixture/repo/tools/"
 # Select the native recipe even on portable hosts; no platform compiler runs.

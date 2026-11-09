@@ -39,5 +39,5 @@ static int stub_native_open(int argc, char **argv, service_generator *g, unsigne
 }
 #define SERVICE_NATIVE
 #define service_native_open stub_native_open
-#include "../service/http.c"
+#include "../service/diagnostic.c"
 #undef service_native_open

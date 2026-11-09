@@ -21,7 +21,7 @@ def sources():
     paths.update(p for p in HERE.parent.rglob('*') if p.is_file() and '__pycache__' not in p.parts)
     paths.update((HERE.parent/'engine-sources.json',
                   ROOT/'tools/long_context_http.py', ROOT/'tools/long_context.py',
-                  ROOT/'docs/development/long-context.md'))
+                  ROOT/'docs/development/testing.md', ROOT/'tests/support/native_http_fixture.c'))
     paths.update(p for p in (HERE.parent/'supervisor').glob('*.py'))
     return [pin(p) for p in sorted(paths)]
 
@@ -109,7 +109,8 @@ def build(target):
                  '-DSERVICE_NATIVE', '-DSERVICE_COMMIT="http-current-source"', '-DSERVICE_DIRTY="true"',
                  *['-I'+str(ROOT/n) for n in ('include', 'src', 'service')]]
         units = [HERE/'observe.c'] + [ROOT/n for n in
-                 ('service/session.c', 'service/tool_grammar.c', 'service/framing.c', 'src/tokenizer.c',
+                 ('service/session.c', 'service/openai.c', 'service/conversation.c',
+                  'service/tool_grammar.c', 'service/framing.c', 'src/tokenizer.c',
                   'src/tokenizer_json.c', 'src/generation.c', 'src/model_facts.c', 'src/safetensors.c')]
         for unit in units:
             obj = target/('host-'+unit.stem+'.o')

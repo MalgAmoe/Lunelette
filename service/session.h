@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "tokenizer_json.h"
+#include "openai.h"
 #define SERVICE_REPLAY_TOKENS 16
 #define SERVICE_IDS 256
 #define SERVICE_CONTEXT_MAX 4352
@@ -48,6 +49,8 @@ typedef struct {
      * output/capacity unchanged on failure, capacity is exact count on success. */
     unsigned native_tools;
     int (*tool_frame)(void *, const unsigned char *, size_t, unsigned *, unsigned *);
+    int (*chat_frame)(void *, const service_conversation *, unsigned *, unsigned *);
+    int (*chat_reset)(void *); /* Checked worker-only reset: 1 success. */
     unsigned eos;
     const char *info;
     /* Immutable policy: 0 legacy, 1 reuse on, 2 strict recompute off.
@@ -91,12 +94,21 @@ typedef struct {
     char stop_reason[32], state[16];
 } service_request;
 typedef struct {
+    service_chat_input input;
+    service_request request;
+    service_chat_event events[SERVICE_EVENTS];
+    uint64_t created;
+    int abandoned;
+} service_chat_job;
+typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     pthread_t worker;
     service_generator generator;
     unsigned session, logical, committed, pending, tokens[SERVICE_CONTEXT_MAX], budget;
     unsigned requests, active;
+    service_chat_job *chat;
+    uint64_t chat_serial;
     unsigned replay_reserved; /* Process lifetime: reset/close never reclaim. */
     unsigned assistant_started, outstanding_tool; /* history index + 1; zero absent */
     char state[16];
@@ -119,8 +131,10 @@ typedef struct {
 uint64_t service_process_footprint(void);
 int service_init(service_session *s, service_generator generator);
 void service_destroy(service_session *s);
-/* Called by socket owner only. Reply always JSON, status is HTTP status.
- * stream=1 means admitted generation; caller drains service_event. */
+/* Internal diagnostic/controller adapter, also used by legacy HTTP test fixtures.
+ * Called by one transport owner. Reply is JSON; status preserves admission codes.
+ * stream=1 means admitted generation; caller drains service_event.
+ * The public OpenAI HTTP transport does not dispatch these routes. */
 int service_route(service_session *s, const char *method, const char *path,
                   const void *body, size_t length, char *reply, size_t size, int *stream);
 /* Transport cannot safely infer request identity from unvalidated input: request_id
@@ -135,6 +149,11 @@ void service_transport_error(service_session *s, const char *error, char *reply,
  * not notices, are authoritative. Attach before admitting transport jobs. */
 void service_set_event_notice(service_session *s, void (*notice)(void *), void *context);
 int service_event(service_session *s, char *event);
+/* Submit transfers input document only on 200. Lease survives terminal polling.
+ * Release abandons/cancels an unfinished job, worker frees after acknowledgment. */
+int service_chat_submit(service_session *, service_chat_input *, char id[65], uint64_t *created);
+int service_chat_poll(service_session *, const char *, service_chat_event *);
+void service_chat_release(service_session *, const char *);
 /* Transport captures the admitted generation ID, never targets a later job. */
 void service_disconnect_request(service_session *s, const char *id);
 /* Strict flat object schema, rejecting NUL even in escaped strings. */

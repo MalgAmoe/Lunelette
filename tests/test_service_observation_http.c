@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-/* SCRIPTED socket/client plumbing only: no inference or numerical evidence. */
+/* SCRIPTED stdio/client plumbing only: no inference or numerical evidence. */
 #include "tokenizer.h"
 #include "support/native_runtime.h"
 
@@ -62,5 +62,5 @@ static int scripted_open(int argc, char **argv, service_generator *g, unsigned *
 
 #define SERVICE_NATIVE
 #define service_native_open scripted_open
-#include "../service/http.c"
+#include "../service/diagnostic.c"
 #undef service_native_open

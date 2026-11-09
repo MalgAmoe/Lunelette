@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real localhost native checkpoint protocol with CPU stubs, not model validation.
+"""Native stdio checkpoint protocol with CPU stubs, not model validation.
 
 Usage: test_service_checkpoint_http.py SERVER OFFICIAL_TOKENIZER_JSON
 All checks remain active under python -O. No downloads or Python model runtime.
@@ -65,9 +65,9 @@ def exercise(executable, tokenizer, policy, directory):
     try:
         request("POST", "/sessions", {})
         request("POST", "/sessions/1/messages", {"role": "user", "content": "Hi"})
-        # Retain the completed stream's client object through admission. The
-        # server may already have closed its socket; deterministic late-server-
-        # close coverage is in test_service_transport.c.
+        # Retain the completed compatibility response object through admission.
+        # Closing it must not cancel the new request on the shared stdio driver.
+        # Actual late-socket-close coverage is in test_service_legacy_transport.c.
         old = service.connect()
         try:
             old.request("POST", "/sessions/1/generate", json.dumps({"id": "old", "budget": 1}))
@@ -145,7 +145,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="lunelette-checkpoint-") as directory:
         for policy in ("on", "off"):
             exercise(sys.argv[1], tokenizer, policy, Path(directory) / policy)
-    print("native stub localhost checkpoint on/off integration passed (not model validation)")
+    print("native stub stdio checkpoint on/off integration passed (not model validation)")
 
 
 if __name__ == "__main__":

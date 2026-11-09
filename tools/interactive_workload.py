@@ -282,7 +282,7 @@ class Adapter:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", required=True)
+    parser.add_argument("--server", required=True, help="internal diagnostic stdio executable (not the public HTTP server)")
     parser.add_argument("--output", required=True)
     parser.add_argument("--test-only", action="store_true", help="existing no-weight protocol server only")
     parser.add_argument("--native-model")

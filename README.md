@@ -12,29 +12,20 @@ Run from the repository root:
 
 ```sh
 make server
-python3 tools/interactive_workload.py \
-  --server build/lunelette-server \
-  --native-model models/Ministral-3-3B-Instruct-2512-FP8/model.safetensors \
-  --native-tokenizer models/tekken.json \
-  --native-strategy compact-fp8-arithmetic --native-prefill mps \
-  --native-context 4352 --native-chunk 256 --native-prefix-reuse on \
-  --output evidence/session-001 --seconds 300 --total-budget 1024
+./build/lunelette-server \
+  --model models/Ministral-3-3B-Instruct-2512-FP8/model.safetensors \
+  --tokenizer models/tekken.json \
+  --strategy compact-fp8-arithmetic --prefill mps --port 8080
 ```
 
-Use a new output directory. After `ready`, send one JSON line at a time, waiting for each command's `final` response:
+In another terminal, use `node tools/openai_chat.mjs --base-url http://127.0.0.1:8080/v1` with an installed OpenAI JS SDK, or any client implementing the [supported Chat Completions subset](docs/guides/openai.md). No API selector is needed or accepted. The server exposes only Chat Completions, models and read-only health/info on loopback.
 
-```json
-{"id":"s1","op":"create"}
-{"id":"m1","op":"message","content":"What is 17 + 25? Answer with the number only."}
-{"id":"g1","op":"generate","budget":32}
-{"id":"q1","op":"quit"}
-```
-
-This is a usage example, not an answer guarantee. It explicitly selects the larger context and reuse; client defaults are compact arithmetic/MPS, 256/256 and legacy reuse. Full FP32 and compact lookup remain supported. See [running](docs/guides/running.md) for all configuration choices, direct HTTP startup and the single-turn CLI (`make`). The CLI stays limited to 256 total tokens.
+Internal ledger/checkpoint/replay/tool diagnostics use a separate `make diagnostic` stdio executable (`build/lunelette-diagnostic`), never public HTTP. See [interactive diagnostics](docs/guides/interactive.md) and [workloads](docs/guides/workloads.md). No model is downloaded automatically.
 
 ## Learn and develop
 
 - [Documentation](docs/README.md): task-oriented guide to the engine.
+- [OpenAI-compatible text chat](docs/guides/openai.md): the public JSON/SSE interface and supported histories.
 - [Interactive commands](docs/guides/interactive.md) and [repeatable workloads/scoring](docs/guides/workloads.md).
 - [Engine design](docs/reference/engine.md), [service contract](docs/reference/service.md), [fixed tools](docs/reference/tools.md) and [tokenizer](docs/reference/tokenizer.md).
 - [Testing](docs/development/testing.md) and [validation contracts](docs/development/validation.md).
