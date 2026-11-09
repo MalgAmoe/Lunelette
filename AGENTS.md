@@ -6,6 +6,12 @@ Lunelette is a learning-first Ministral 3 inference engine in C. Understandable 
 
 Verify architecture details against the exact checkpoint configuration and trusted implementation. Do not assume all model sizes share every architectural detail. Describe implemented capabilities accurately: embedding lookup is not full inference.
 
+## Settled decisions and handoffs
+
+Read [NUM-001](docs/development/validation.md#num-001) before interpreting historical independent-reference failures. Their work disposition is settled: preserve evidence and continue authorized engineering, not a standing blocker or warning banner. Do not reopen investigation without new/materially worse comparable evidence or explicit user reconsideration, and authorization for expanded tracing. Existing regression/finite/state safeguards remain required.
+
+When summarizing, compacting, delegating or reviewing, preserve a finding's decision, scope and reopening conditions alongside its raw result. A historical failure alone is not an active task. Reconcile conflicting summaries against the current decision before doing work; never make the user repeatedly re-settle it. Documentation updates must preserve this distinction rather than copying old warnings into current entrypoints.
+
 ## C style
 
 - Use C11 and the standard library for shared host code. Isolate and explain platform-specific code when a concrete need arises.

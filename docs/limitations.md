@@ -20,9 +20,9 @@ Defaults, C enum-zero compatibility and comparator exceptions are documented in 
 
 <a id="independent-numerical-evidence"></a>
 
-## Independent numerical acceptance: FAIL/open
+## Historical independent-reference evidence
 
-The independent reconstructed-FP32 PyTorch/Hugging Face comparison has retained strict failures under finite checks and `abs(actual - reference) <= 2e-4 + 1e-4 * abs(reference)`. The native engine is a **provisional engineering control**, not an independent mathematical oracle. Frozen native agreement and unchanged token choices do not close this gate. See [validation policy](development/validation.md) for commands, exact-versus-changed-schedule contracts and treatment of known mismatches.
+The independent reconstructed-FP32 PyTorch/Hugging Face comparison has retained strict failures under finite checks and `abs(actual - reference) <= 2e-4 + 1e-4 * abs(reference)`. The native engine is a **provisional engineering control**, not an independent mathematical oracle. These are retained comparison results, not an active engineering gate. **Disposition settled: continue authorized work; do not reopen the historical investigation without the trigger and authorization in [NUM-001](development/validation.md#num-001).** This disposition does not relabel the comparisons as passes. See [validation policy](development/validation.md) for commands and exact-versus-changed-schedule contracts.
 
 The retained short-context service investigation at `c79c292042b066a15586b7fd4ce16184d9a93c3f` used prefixes 6/24/150/248, cached steps and reset repeats. Its logit failures include five distinct mode/state vectors (MPS prefix 248 cached steps 3/4/5; custom steps 3/4), with maximum absolute differences about 0.000525 and 0.000384 respectively. Intermediate mismatches also exist. Matching argmaxes in that bounded panel do not cover near ties, arbitrary prompts or long trajectories. These are source-bound observations, not fresh results for the current checkout.
 

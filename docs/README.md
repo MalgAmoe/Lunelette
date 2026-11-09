@@ -1,6 +1,6 @@
 # Documentation
 
-Start with the [quickstart](../README.md). These pages describe the supported engine and maintained diagnostic tools, not a sequence of implementation milestones. **Independent numerical acceptance remains FAIL/open**; [limitations](limitations.md) separates supported behavior from verified scope.
+Start with the [quickstart](../README.md). These pages describe the supported engine and maintained diagnostic tools, not a sequence of implementation milestones. [Limitations](limitations.md) separates supported behavior from verified scope.
 
 ## Run it
 

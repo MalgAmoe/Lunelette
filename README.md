@@ -2,7 +2,7 @@
 
 A learning-first Ministral 3 3B **text-only** inference engine in C, with one resident Metal/MPS runtime on Apple Silicon. It provides a persistent local service, streamed multi-turn sessions, fixed tool profiles, checkpoints and a single-turn CLI.
 
-**Experimental: independent numerical acceptance remains FAIL/open.** Operational diagnostic use, native regression agreement and task quality are different claims. Read [supported scope and limitations](docs/limitations.md).
+See [supported scope and limitations](docs/limitations.md) for capabilities and source-bound validation evidence.
 
 ## Quickstart
 

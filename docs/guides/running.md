@@ -2,7 +2,7 @@
 
 Run every command below from the engine repository root. Native execution requires macOS 15+, supported Apple Silicon, Make and Command Line Tools/macOS SDK; it links Foundation, Metal and MetalPerformanceShaders. Python 3 is optional client tooling, not an engine runtime dependency. Nothing is downloaded automatically.
 
-Supply the official HF-layout `Ministral-3-3B-Instruct-2512-FP8/model.safetensors` and its Tekken 13 `tekken.json`. Examples use ignored local `models/` placeholders; HF tokenizer JSON is not a substitute. Only the mixed FP8/BF16 single-file checkpoint is supported, not shards or BF16 fallback. Independent numerical acceptance remains **FAIL/open**; see [limitations](../limitations.md).
+Supply the official HF-layout `Ministral-3-3B-Instruct-2512-FP8/model.safetensors` and its Tekken 13 `tekken.json`. Examples use ignored local `models/` placeholders; HF tokenizer JSON is not a substitute. Only the mixed FP8/BF16 single-file checkpoint is supported, not shards or BF16 fallback. See [limitations](../limitations.md) for supported scope.
 
 ## Persistent service
 

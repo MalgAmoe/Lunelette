@@ -42,7 +42,7 @@ python3 tools/replay_logits.py reference/replay-logits.bin candidate/replay-logi
 
 The parser rejects malformed/oversized/truncated/nonfinite data and checks each record's first-tie greedy argmax. Comparisons require nonempty equal-length trajectories with identical full prefixes and forced IDs. The default compares all finite float32 bits, including signed zero. The explicit changed-partition mode uses only the fixed rule `abs(error) <= 2e-4 + 1e-4 * abs(reference)`; it is not permission to relax a failed same-schedule result. Mismatches exit nonzero. Relative error at zero reference is reported as null rather than non-standard JSON infinity.
 
-Files do not themselves attest model/code/strategy identity. Bind comparisons to the corresponding pinned launch inputs and `/info` metadata. This is a native artifact comparator, **not an independent numerical oracle**. Known independent reference discrepancies and long-context independent-validation gaps remain. `task_success` is always null; forced text never becomes a successful model answer.
+Files do not themselves attest model/code/strategy identity. Bind comparisons to the corresponding pinned launch inputs and `/info` metadata. This is a native artifact comparator, **not an independent numerical oracle**. `task_success` is always null; forced text never becomes a successful model answer.
 
 ## Tests
 

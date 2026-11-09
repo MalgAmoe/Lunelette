@@ -38,7 +38,7 @@ Reconstruction is FP8 decoded to FP32 multiplied by the BF16 weight scale widene
 
 Custom kernels use safe/precise FP32 Metal math with contraction disabled; projection uses compensated per-lane accumulation and SIMDgroup reduction. RMSNorm epsilon is 1e-5. YaRN uses theta 1e6, factor 16, original context 16384 and beta 32/1, split-half rotation and integer-block query scaling. Attribution is in [NOTICE](../../NOTICE). The checkpoint's larger position limit does not authorize runtime profiles beyond the explicit capacities below.
 
-MPS uses Float32 storage, tight row strides, transposed right operand, alpha 1 and beta 0. Its internal accumulation precision is unspecified; Float32 storage is not proof of full-FP32 accumulation. Independent numerical acceptance remains **FAIL/open**. Exact native agreement, operator checks and generated text do not replace [independent validation](../development/validation.md).
+MPS uses Float32 storage, tight row strides, transposed right operand, alpha 1 and beta 0. Its internal accumulation precision is unspecified; Float32 storage is not proof of full-FP32 accumulation. See [validation](../development/validation.md) for the distinct native-regression and independent-reference comparison contracts.
 
 ## Projection storage and execution
 

@@ -164,6 +164,10 @@ int main(int argc, char **argv)
     CHECK(service_native_open(15, arguments, &generator, &port));
     CHECK(creates == 1 && port == 0);
     CHECK(strstr(generator.info, "\"model_load_count\":1"));
+    CHECK(strstr(generator.info, "settled disposition NUM-001 in docs/development/validation.md#num-001"));
+    CHECK(!strstr(generator.info, "strict independent reference gates unresolved"));
+    CHECK(strstr(generator.info, "\"numerical_validation\":\"diagnostic_known_reference_mismatches\""));
+    CHECK(strstr(generator.info, "\"numerical_comparison_performed_at_startup\":false"));
     CHECK(strstr(generator.info, "\"published_validation_document\":\"docs/limitations.md#independent-numerical-evidence\""));
     CHECK(strstr(generator.info, "\"long_context_validation_document\":\"docs/limitations.md#long-context-evidence\""));
     CHECK(strstr(generator.info, "\"checkpoint_validation_document\":\"docs/limitations.md#checkpoint-evidence\""));
