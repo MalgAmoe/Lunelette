@@ -45,6 +45,47 @@ static int nonblocking(int fd)
     int flags = fcntl(fd, F_GETFL, 0);
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+/* Both ends belong to the HTTP thread; keep them alive until worker join. */
+static int notice_open(int descriptors[2])
+{
+    descriptors[0] = descriptors[1] = -1;
+    if (pipe(descriptors)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        int flags = fcntl(descriptors[i], F_GETFD);
+        if (flags < 0 || fcntl(descriptors[i], F_SETFD, flags | FD_CLOEXEC) < 0 ||
+            !nonblocking(descriptors[i])) {
+            int saved_errno = errno;
+            close(descriptors[0]);
+            close(descriptors[1]);
+            descriptors[0] = descriptors[1] = -1;
+            errno = saved_errno;
+            return 0;
+        }
+    }
+    return 1;
+}
+static void notice_write(void *context)
+{
+    int saved_errno = errno;
+    int fd = *(int *)context;
+    char byte = 1;
+    /* EAGAIN means a notice is already readable. Other failures are harmless:
+     * the queue remains authoritative and the 50 ms deadline poll remains. */
+    while (write(fd, &byte, 1) < 0 && errno == EINTR) {}
+    errno = saved_errno;
+}
+static void notice_drain(int fd)
+{
+    int saved_errno = errno;
+    char bytes[256];
+    ssize_t length;
+    do {
+        length = read(fd, bytes, sizeof(bytes));
+    } while (length > 0 || (length < 0 && errno == EINTR));
+    errno = saved_errno;
+}
 static void close_connection(connection *c, service_session *s)
 {
     if (c->streaming) {
@@ -294,12 +335,23 @@ int main(int argc, char **argv)
         close(listener);
         return 1;
     }
+    int notices[2];
+    if (!notice_open(notices)) {
+        perror("service notice pipe");
+        service_destroy(session);
+        free(session);
+        close(listener);
+        return 1;
+    }
+    service_set_event_notice(session, notice_write, &notices[1]);
     fprintf(stderr, "{\"event\":\"listening\",\"port\":%u,\"model_loaded\":%s}\n",
             ntohs(address.sin_port), generator.info ? "true" : "false");
     fflush(stderr);
     connection *clients = calloc(CLIENTS, sizeof(*clients));
     if (!clients) {
         service_destroy(session);
+        close(notices[0]);
+        close(notices[1]);
         free(session);
         close(listener);
         return 1;
@@ -311,7 +363,12 @@ int main(int argc, char **argv)
     int stream_owner = -1;
     int exit_status = 0;
     while (!stopping) {
-        struct pollfd polls[CLIENTS + 1] = {{listener, POLLIN, 0}};
+        /* Drain BEFORE checking the queue. An arrival after that check leaves
+         * a readable byte for poll, including arrivals just before sleeping.
+         * Do not retain readability when a slow client's output is full. */
+        notice_drain(notices[0]);
+        struct pollfd polls[CLIENTS + 2] = {{listener, POLLIN, 0}};
+        polls[CLIENTS + 1] = (struct pollfd){notices[0], POLLIN, 0};
         for (unsigned i = 0; i < CLIENTS; i++) {
             connection *c = &clients[i];
             if (c->fd >= 0 && c->streaming && c->sent == c->output_length) {
@@ -331,7 +388,7 @@ int main(int argc, char **argv)
                 polls[i + 1].events |= POLLOUT;
             }
         }
-        int result = poll(polls, CLIENTS + 1, 50);
+        int result = poll(polls, CLIENTS + 2, 50);
         if (result < 0) {
             if (errno == EINTR) {
                 continue;
@@ -443,6 +500,8 @@ int main(int argc, char **argv)
     }
     free(clients);
     service_destroy(session);
+    close(notices[0]);
+    close(notices[1]);
     free(session);
     return exit_status;
 }

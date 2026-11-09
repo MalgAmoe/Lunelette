@@ -326,8 +326,69 @@ static void checkpoint_tests(void)
     CHECK(!pthread_mutex_destroy(&f.lock));
 }
 
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    unsigned calls;
+} notice_probe;
+static void count_notice(void *context)
+{
+    notice_probe *probe = context;
+    pthread_mutex_lock(&probe->lock);
+    probe->calls++;
+    pthread_cond_signal(&probe->wake);
+    pthread_mutex_unlock(&probe->lock);
+}
+static void notice_transition_test(int drain_started)
+{
+    fake f = {.block_at = 1};
+    notice_probe probe = {0};
+    CHECK(!pthread_mutex_init(&f.lock, NULL));
+    CHECK(!pthread_cond_init(&f.wake, NULL));
+    CHECK(!pthread_mutex_init(&probe.lock, NULL));
+    CHECK(!pthread_cond_init(&probe.wake, NULL));
+    service_generator g = {.context = &f, .next = next, .materialize = commit,
+        .reset = reset, .destroy = destroy};
+    CHECK(service_init(&session, g));
+    service_set_event_notice(&session, count_notice, &probe);
+    CHECK(route("POST", "/sessions", "{}") == 200);
+    CHECK(route("POST", "/sessions/1/messages", "{\"role\":\"user\",\"content\":\"hi\"}") == 200);
+    CHECK(route("POST", "/sessions/1/generate", "{\"id\":\"notice\",\"budget\":8}") == 200);
+    struct timespec deadline;
+    CHECK(!clock_gettime(CLOCK_REALTIME, &deadline));
+    deadline.tv_sec += 3;
+    pthread_mutex_lock(&probe.lock);
+    while (!probe.calls) {
+        CHECK(!pthread_cond_timedwait(&probe.wake, &probe.lock, &deadline));
+    }
+    pthread_mutex_unlock(&probe.lock);
+    /* Worker rendezvous, not a latency assertion. */
+    pthread_mutex_lock(&f.lock);
+    while (!f.entered) {
+        CHECK(!pthread_cond_timedwait(&f.wake, &f.lock, &deadline));
+    }
+    if (drain_started) {
+        char event[SERVICE_EVENT_BYTES];
+        CHECK(service_event(&session, event) && strstr(event, "\"event\":\"started\""));
+        CHECK(!service_event(&session, event));
+    }
+    f.released = 1;
+    pthread_cond_broadcast(&f.wake);
+    pthread_mutex_unlock(&f.lock);
+    /* Callback context remains alive through shutdown's terminal publication. */
+    service_destroy(&session);
+    CHECK(probe.calls == (drain_started ? 2u : 1u));
+    CHECK(session.count >= (drain_started ? 1u : 2u));
+    CHECK(!pthread_cond_destroy(&probe.wake));
+    CHECK(!pthread_mutex_destroy(&probe.lock));
+    CHECK(!pthread_cond_destroy(&f.wake));
+    CHECK(!pthread_mutex_destroy(&f.lock));
+}
+
 int main(void)
 {
+    notice_transition_test(0);
+    notice_transition_test(1);
     tj_document d;
     const char *bad[] = {"{\"id\":1,\"id\":2}", "{\"x\":1}", "{\"id\":\"\\u0000\"}",
         "{\"id\":\"\\ud800\"}", "{\"id\":[]}", "{\"id\":01}", "{\"id\":1e}",

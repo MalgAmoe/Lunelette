@@ -2,6 +2,7 @@
 #include "session.h"
 #include "tool_grammar.h"
 #include <stdio.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -315,6 +316,11 @@ static void event_locked(service_session *s, const char *type, const char *text,
         return;
     }
     s->count++;
+    if (s->count == 1 && s->event_notice) {
+        int saved_errno = errno;
+        s->event_notice(s->event_notice_context);
+        errno = saved_errno;
+    }
 }
 
 static void add_work(service_work *total, const service_work *work)
@@ -809,6 +815,19 @@ void service_disconnect_request(service_session *s, const char *id)
         cancel_locked(s, "disconnect");
     }
     pthread_mutex_unlock(&s->lock);
+}
+
+void service_set_event_notice(service_session *s, void (*notice)(void *), void *context)
+{
+    int saved_errno = errno;
+    pthread_mutex_lock(&s->lock);
+    s->event_notice = notice;
+    s->event_notice_context = context;
+    if (notice && s->count) {
+        notice(context);
+    }
+    pthread_mutex_unlock(&s->lock);
+    errno = saved_errno;
 }
 
 int service_event(service_session *s, char *event)

@@ -30,6 +30,8 @@ A selected token is not yet a model input: logits from the committed prefix sele
 
 Runtime callbacks remain on the worker and outside the session mutex; state/receipt publication is synchronized separately. This lets HTTP inspection/cancel intent proceed while a GPU call waits, but does not preempt that call. CPU framing still runs on the socket owner under the mutex and is not promised asynchronous latency. Keep grammar extraction separate from these synchronization and publication rules. Timing windows can contain multiple prefill/append calls; use the work-v2 call/token counters rather than interpreting timing-step counts as individual GPU API calls.
 
+The socket owner polls a nonblocking notification pipe alongside its connections. Successful empty-to-nonempty event-queue publication wakes that poll; notifications are coalesced hints, not event payloads. The queue remains authoritative. The socket owner drains notices before checking the queue, so publication racing with poll entry remains visible without keeping a slow client's poll continuously ready. The existing 50 ms fallback and connection deadlines remain. Both pipe ends stay alive until the worker has joined; notification callbacks run under the session mutex and must not block or reenter session APIs.
+
 ## HTTP API
 
 HTTP/1.1 requires exactly one nonempty Host and one Content-Length, **including zero-length GETs**. Transfer coding, pipelining and embedded NUL are rejected. Connections close after one response. Mutation bodies are strict flat JSON objects; unknown/duplicate keys and invalid schemas fail rather than being ignored.

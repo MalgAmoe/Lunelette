@@ -103,6 +103,8 @@ typedef struct {
     service_request history[SERVICE_IDS];
     char events[SERVICE_EVENTS][SERVICE_EVENT_BYTES];
     unsigned head, count;
+    void (*event_notice)(void *);
+    void *event_notice_context;
     unsigned char utf8[4];
     unsigned utf8_length;
     uint64_t startup_footprint;
@@ -125,6 +127,13 @@ int service_route(service_session *s, const char *method, const char *path,
  * is the empty string. Error names are internal constant strings, not user input.
  * Takes the session mutex; do not call while holding it. */
 void service_transport_error(service_session *s, const char *error, char *reply, size_t size);
+/* Optional coalesced notice, called under the session lock on empty->nonempty.
+ * Callback must not block or reenter any session API. Attachment takes the lock
+ * and also notifies an already pending queue. NULL disables; default is NULL.
+ * Caller owns context: keep it alive through replacement/detachment (which waits
+ * for any callback), or through service_destroy joining the worker. Queue contents,
+ * not notices, are authoritative. Attach before admitting transport jobs. */
+void service_set_event_notice(service_session *s, void (*notice)(void *), void *context);
 int service_event(service_session *s, char *event);
 /* Transport captures the admitted generation ID, never targets a later job. */
 void service_disconnect_request(service_session *s, const char *id);
