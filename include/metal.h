@@ -89,6 +89,13 @@ int lunelette_metal_prefill(lunelette_metal *context, const int64_t *ids, size_t
     const float **logits, char *error, size_t capacity);
 int lunelette_metal_decode(lunelette_metal *context, int64_t token,
     const float **logits, char *error, size_t capacity);
+/* Evaluates 1..8 tokens (ids[0] plus draft tokens ids[1..count-1]) in one batched
+ * forward pass, writing up to count verified greedy next tokens into next_tokens
+ * and storing the count of produced tokens in *produced_out (1..count). Rewinds
+ * KV length to match the accepted prefix. Preserves exact greedy equivalence. */
+int lunelette_metal_verify_greedy(lunelette_metal *context, const int64_t *ids,
+    size_t count, int64_t eos_token, int64_t *next_tokens, size_t *produced_out,
+    char *error, size_t capacity);
 
 /* Batched nonempty suffix, requiring a valid nonempty prefix. Same validation,
  * failure and borrowed-output contracts as decode; count<=B and length+count<=C.

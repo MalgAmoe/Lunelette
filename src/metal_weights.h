@@ -36,6 +36,11 @@ int lunelette_metal_weights_load_raw(lunelette_metal_weights *weights, size_t in
  * rejects nonfinite BF16. Failure may partially modify the unpublished output. */
 int lunelette_metal_weights_load_bf16_raw(lunelette_metal_weights *weights,
     unsigned char *out, size_t count, char *error, size_t capacity);
+/* Validates an already-read raw F8 payload buffer against compact admission rules. */
+int lunelette_metal_weights_validate_fp8_buf(const lunelette_metal_weights *weights,
+    size_t index, const unsigned char *buf, size_t count, char *error, size_t capacity);
+/* Validates an already-read raw little-endian BF16 buffer (rejects NaN/Inf). */
+int lunelette_metal_weights_validate_bf16_buf(const unsigned char *buf, size_t count);
 /* Validates every allocation size and sums before allocation/admission. */
 int lunelette_metal_weights_account_configured(const lunelette_metal_weights *weights,
     lunelette_metal_strategy strategy, lunelette_metal_limits limits,

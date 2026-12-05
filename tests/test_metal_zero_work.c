@@ -123,6 +123,20 @@ int lunelette_metal_decode(lunelette_metal *metal, int64_t token,
     return lunelette_metal_prefill(metal, NULL, 0, logits, error, capacity);
 }
 
+int lunelette_metal_verify_greedy(lunelette_metal *metal, const int64_t *ids,
+    size_t count, int64_t eos_token, int64_t *next_tokens, size_t *produced_out,
+    char *error, size_t capacity)
+{
+    (void)metal;
+    (void)ids;
+    (void)count;
+    (void)eos_token;
+    (void)next_tokens;
+    (void)produced_out;
+    snprintf(error, capacity, "verify should not be called in zero-work test");
+    return -1;
+}
+
 int main(void)
 {
     char *args[] = {"test", "--tokenizer", "fake",

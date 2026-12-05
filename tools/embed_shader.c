@@ -13,16 +13,17 @@ static const char shader_facts[] =
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
+    if (argc != 2 && argc != 3) {
         return 1;
     }
+    const char *symbol = argc == 3 ? argv[2] : "lunelette_metal_shader";
     FILE *input = fopen(argv[1], "rb");
     if (!input) {
         perror(argv[1]);
         return 1;
     }
-    puts("/* Generated from src/metal_kernels.metal. */");
-    puts("static const unsigned char lunelette_metal_shader[] = {");
+    printf("/* Generated from %s. */\n", argv[1]);
+    printf("static const unsigned char %s[] = {\n", symbol);
     size_t column = 0;
     for (size_t i = 0; i < sizeof shader_facts - 1; i++) {
         printf("%u,", (unsigned)(unsigned char)shader_facts[i]);

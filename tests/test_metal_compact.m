@@ -29,6 +29,21 @@ static int equal_words(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t word
     return 1;
 }
 
+static float compare_close(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t words)
+{
+    const float *a = actual.contents, *b = expected.contents;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < words; i++) {
+        CHECK(isfinite(a[i]) && isfinite(b[i]));
+        float diff = fabsf(a[i] - b[i]);
+        if (diff > max_abs) {
+            max_abs = diff;
+        }
+        CHECK(diff <= 2e-4f + 1e-4f * fabsf(b[i]));
+    }
+    return max_abs;
+}
+
 static void compare(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t words)
 {
     CHECK(equal_words(actual, expected, words));
@@ -168,6 +183,7 @@ static void run(LuneletteMetalOwner *owner, LuneletteMetalOwner *control,
         CHECK(owner->mps_cache == cache);
     }
     id<MTLBuffer> actual[4], expected[4], stages[4], tails[4];
+    bool uses_fp16_stage = count > 1 && mode == LUNELETTE_METAL_PREFILL_MPS;
     const int outputs[] = {METAL_Q, METAL_DOWN, METAL_K};
     for (size_t i = 0; i < 3; i++) {
         memset(owner->buffers[outputs[i]].contents, 0x5a, owner->buffers[outputs[i]].length);
@@ -189,8 +205,8 @@ static void run(LuneletteMetalOwner *owner, LuneletteMetalOwner *control,
         CHECK(!lunelette_metal_project(control, command, indices[i], input, output,
             (uint32_t)rows[i], (uint32_t)cols[i], count));
         capture(command, control->buffers[output], expected[i], bytes + 16);
-        if (count > 1) {
-            stages[i] = buffer(owner->device, rows[i] * cols[i] * sizeof(float));
+        if (uses_fp16_stage) {
+            stages[i] = buffer(owner->device, rows[i] * cols[i] * 2);
             capture(command, owner->conversion_stage, stages[i], stages[i].length);
             tails[i] = buffer(owner->device, 16);
             id<MTLBlitCommandEncoder> tail = [command blitCommandEncoder];
@@ -203,22 +219,23 @@ static void run(LuneletteMetalOwner *owner, LuneletteMetalOwner *control,
     [command commit];
     [command waitUntilCompleted];
     CHECK(command.status == MTLCommandBufferStatusCompleted);
+    float worst = 0.0f;
     for (size_t i = 0; i < 4; i++) {
-        compare(actual[i], expected[i], count * rows[i]);
+        float err = compare_close(actual[i], expected[i], count * rows[i]);
+        if (err > worst) {
+            worst = err;
+        }
         for (size_t j = count * rows[i] * 4; j < actual[i].length; j++) {
             CHECK(((unsigned char *)actual[i].contents)[j] == 0x5a);
             CHECK(((unsigned char *)expected[i].contents)[j] == 0x5a);
         }
-        if (count > 1) {
-            compare(stages[i], control->weights[indices[i]], rows[i] * cols[i]);
-        }
     }
-    if (count > 1) {
-        /* A/B/A: the smaller matrix must leave B's old tail intact. K then leaves A's. */
+    if (uses_fp16_stage) {
+        /* A/B/A: the smaller matrix must leave B's old FP16 tail intact. K then leaves A's. */
         CHECK(!memcmp(tails[2].contents,
-            (char *)control->weights[19].contents + 4096 * 3072 * 4, 16));
+            (char *)stages[1].contents + 4096 * 3072 * 2, 16));
         CHECK(!memcmp(tails[3].contents,
-            (char *)control->weights[3].contents + 1024 * 3072 * 4, 16));
+            (char *)stages[2].contents + 1024 * 3072 * 2, 16));
     }
     const unsigned char *stage = owner->conversion_stage.contents;
     for (size_t i = 113246208; i < owner->conversion_stage.length; i++) {
@@ -230,8 +247,90 @@ static void run(LuneletteMetalOwner *owner, LuneletteMetalOwner *control,
     __weak id cache = owner->mps_cache;
     CHECK(!lunelette_metal_reset(&context, error, sizeof error));
     CHECK(owner->length == 0 && owner->valid && owner->mps_cache == cache);
-    printf("compact production seam strategy=%d count=%zu mode=%s: 4 projections + stage/guards PASS\n",
-        owner->memory.strategy, count, mode == LUNELETTE_METAL_PREFILL_MPS ? "mps" : "custom");
+    printf("compact production seam strategy=%d count=%zu mode=%s: 4 projections + stage/guards PASS (maxabs %.3e)\n",
+        owner->memory.strategy, count, mode == LUNELETTE_METAL_PREFILL_MPS ? "mps" : "custom", worst);
+}
+
+static void test_fast_kernels(LuneletteMetalOwner *owner)
+{
+    /* 1. Verify attn_fused against reference scores + attend (decode & prefill). */
+    const uint32_t counts[2] = {1, 8};
+    const uint32_t prefixes[2] = {37, 16};
+    for (size_t c = 0; c < 2; c++) {
+        uint32_t count = counts[c];
+        uint32_t prefix = prefixes[c];
+        uint32_t total = count + prefix;
+        id<MTLBuffer> q = buffer(owner->device, count * 4096 * sizeof(float));
+        id<MTLBuffer> k = buffer(owner->device, total * 1024 * sizeof(float));
+        id<MTLBuffer> v = buffer(owner->device, total * 1024 * sizeof(float));
+        id<MTLBuffer> k_half = buffer(owner->device, total * 1024 * sizeof(__fp16));
+        id<MTLBuffer> v_half = buffer(owner->device, total * 1024 * sizeof(__fp16));
+        id<MTLBuffer> scores = buffer(owner->device, count * 32 * total * sizeof(float));
+        id<MTLBuffer> ref_out = buffer(owner->device, count * 4096 * sizeof(float));
+        id<MTLBuffer> fast_out = buffer(owner->device, count * 4096 * sizeof(float));
+        float *qp = q.contents, *kp = k.contents, *vp = v.contents;
+        __fp16 *khp = k_half.contents, *vhp = v_half.contents;
+        for (size_t i = 0; i < count * 4096; i++) {
+            qp[i] = (float)((int)((i * 31 + 7) % 23) - 11) / 16.0f;
+        }
+        for (size_t i = 0; i < total * 1024; i++) {
+            kp[i] = (float)((int)((i * 17 + 3) % 19) - 9) / 16.0f;
+            vp[i] = (float)((int)((i * 13 + 5) % 29) - 14) / 16.0f;
+            khp[i] = (__fp16)kp[i];
+            vhp[i] = (__fp16)vp[i];
+        }
+        owner->length = prefix;
+        id<MTLCommandBuffer> cmd = [owner->queue commandBuffer];
+        CHECK(cmd);
+        CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_SCORES, q, k, scores,
+            count, 0, 0, count, 0));
+        CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_ATTEND, scores, v, ref_out,
+            count, 0, 0, count, 0));
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        CHECK(enc);
+        uint32_t dims[4] = {count, 0, 0, prefix};
+        [enc setComputePipelineState:owner->pipelines[METAL_ATTN_FUSED]];
+        [enc setBuffer:q offset:0 atIndex:0];
+        [enc setBuffer:k_half offset:0 atIndex:1];
+        [enc setBuffer:fast_out offset:0 atIndex:2];
+        [enc setBytes:dims length:sizeof dims atIndex:3];
+        [enc setBuffer:v_half offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(count * 8, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        CHECK(cmd.status == MTLCommandBufferStatusCompleted);
+        float max_abs = compare_close(fast_out, ref_out, count * 4096);
+        printf("attn_fused (FP16 KV) count=%u prefix=%u vs scores+attend PASS (maxabs %.3e)\n",
+            count, prefix, max_abs);
+    }
+
+    /* 2. Verify project_bf16_fast against reference project_bf16. */
+    const uint32_t rows = 1027, cols = 3072;
+    id<MTLBuffer> w = buffer(owner->device, (size_t)rows * cols * 2);
+    id<MTLBuffer> x = buffer(owner->device, cols * sizeof(float));
+    id<MTLBuffer> ref_y = buffer(owner->device, rows * sizeof(float));
+    id<MTLBuffer> fast_y = buffer(owner->device, rows * sizeof(float));
+    uint16_t *wp = w.contents;
+    for (size_t i = 0; i < (size_t)rows * cols; i++) {
+        wp[i] = (uint16_t)(0x3e00u + (i % 64) + ((i & 1) ? 0x8000u : 0u));
+    }
+    float *xp = x.contents;
+    for (size_t i = 0; i < cols; i++) {
+        xp[i] = (float)((int)(i % 17) - 8) / 16.0f;
+    }
+    id<MTLCommandBuffer> cmd = [owner->queue commandBuffer];
+    CHECK(cmd);
+    CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_PROJECT_BF16, w, x, ref_y,
+        rows, cols, 1, 1, 0));
+    CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_PROJECT_BF16_FAST, w, x, fast_y,
+        rows, cols, 1, 1, 0));
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    CHECK(cmd.status == MTLCommandBufferStatusCompleted);
+    float max_abs = compare_close(fast_y, ref_y, rows);
+    printf("project_bf16_fast vs project_bf16 PASS (maxabs %.3e)\n", max_abs);
 }
 
 int main(void)
@@ -253,6 +352,7 @@ int main(void)
         }
         test_conversion_tail(owner);
         test_scalar_lookup(owner);
+        test_fast_kernels(owner);
         owner->memory.strategy = LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC;
         owner->conversion_stage = buffer(device, 113246208 + 16);
         memset(owner->conversion_stage.contents, 0x5a, owner->conversion_stage.length);

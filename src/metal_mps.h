@@ -8,6 +8,7 @@
 @interface LuneletteMPSCache : NSObject {
 @public
     size_t count;
+    bool compact_fp16;
     MPSMatrix *inputs[LUNELETTE_METAL_WEIGHT_COUNT];
     MPSMatrix *weights[LUNELETTE_METAL_WEIGHT_COUNT];
     MPSMatrix *outputs[LUNELETTE_METAL_WEIGHT_COUNT];

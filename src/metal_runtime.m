@@ -1,6 +1,7 @@
 #include "metal_internal.h"
 #include "metal_options.h"
 #include "metal_shader.h"
+#include "metal_shader_fast.h"
 #include <mach/mach.h>
 #include <errno.h>
 #include <time.h>
@@ -103,33 +104,57 @@ static int memory_guard(uint64_t weights_bytes, char *error, size_t capacity)
     return metal_memory_guard(weights_bytes, probe, error, capacity);
 }
 
-int lunelette_metal_create_pipelines(LuneletteMetalOwner *owner, char *error, size_t capacity)
+static id<MTLLibrary> compile_shader_library(id<MTLDevice> device,
+    const unsigned char *bytes, size_t length, bool fast_math, char *error, size_t capacity)
 {
     NSError *failure = nil;
     MTLCompileOptions *options = [MTLCompileOptions new];
     if (!options) {
         snprintf(error, capacity, "Metal compile options allocation failed");
-        return -1;
+        return nil;
     }
-    options.mathMode = MTLMathModeSafe;
-    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    if (fast_math) {
+        options.mathMode = MTLMathModeFast;
+    } else {
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    }
     options.languageVersion = MTLLanguageVersion3_2;
-    NSString *source = [[NSString alloc] initWithBytes:lunelette_metal_shader
-        length:sizeof lunelette_metal_shader - 1 encoding:NSUTF8StringEncoding];
+    NSString *source = [[NSString alloc] initWithBytes:bytes length:length
+        encoding:NSUTF8StringEncoding];
     if (!source) {
         snprintf(error, capacity, "Metal embedded source allocation failed");
-        return -1;
+        return nil;
     }
-    id<MTLLibrary> library = [owner->device newLibraryWithSource:source
-        options:options error:&failure];
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&failure];
     if (!library) {
         snprintf(error, capacity, "Metal shader compilation: %s",
             failure ? failure.localizedDescription.UTF8String : "no library");
+        return nil;
+    }
+    return library;
+}
+
+int lunelette_metal_create_pipelines(LuneletteMetalOwner *owner, char *error, size_t capacity)
+{
+    NSError *failure = nil;
+    id<MTLLibrary> ref_lib = compile_shader_library(owner->device, lunelette_metal_shader,
+        sizeof lunelette_metal_shader - 1, false, error, capacity);
+    if (!ref_lib) {
+        return -1;
+    }
+    id<MTLLibrary> fast_lib = compile_shader_library(owner->device, lunelette_metal_shader_fast,
+        sizeof lunelette_metal_shader_fast - 1, true, error, capacity);
+    if (!fast_lib) {
         return -1;
     }
     NSArray<NSString *> *names = @[@"project", @"norm", @"element", @"rope", @"scores", @"attend",
-        @"convert_fp8", @"project_fp8", @"project_fp8_lookup", @"project_bf16"];
+        @"convert_fp8", @"project_fp8", @"project_fp8_lookup", @"project_bf16",
+        @"element_fast", @"convert_fp8_f16", @"cast_f32_to_f16", @"scale_f32",
+        @"project_fp8_fast", @"project_fp8_batch", @"project_bf16_fast",
+        @"project_bf16_batch", @"attn_fused", @"rope_kv"];
     for (size_t i = 0; i < METAL_PIPELINE_COUNT; i++) {
+        id<MTLLibrary> library = i < METAL_REF_PIPELINE_COUNT ? ref_lib : fast_lib;
         id<MTLFunction> function = [library newFunctionWithName:names[i]];
         if (function) {
             owner->pipelines[i] = [owner->device newComputePipelineStateWithFunction:function
@@ -248,11 +273,8 @@ lunelette_metal *lunelette_metal_create_configured(const char *path,
             goto cleanup;
         }
         for (size_t i = 0; i < LUNELETTE_METAL_WEIGHT_COUNT; i++) {
-            bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
-                strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
-                staged.weights[i].tensor->dtype == ST_F8_E4M3;
-            bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
-            size_t element_bytes = compact ? 1 : (bf16_head ? 2 : sizeof(float));
+            size_t element_bytes = metal_strategy_weight_elem_bytes(strategy, i,
+                staged.weights[i].tensor->dtype == ST_F8_E4M3);
             size_t bytes;
             if (metal_plan_buffer_fits(staged.weights[i].elements,
                     element_bytes, maximum, &bytes)) {
@@ -281,11 +303,10 @@ lunelette_metal *lunelette_metal_create_configured(const char *path,
             }
         }
         for (size_t i = 0; i < LUNELETTE_METAL_WEIGHT_COUNT; i++) {
-            bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
-                strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
-                staged.weights[i].tensor->dtype == ST_F8_E4M3;
-            bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
-            size_t element_bytes = compact ? 1 : (bf16_head ? 2 : sizeof(float));
+            bool is_fp8 = staged.weights[i].tensor->dtype == ST_F8_E4M3;
+            bool compact = metal_strategy_is_compact(strategy) && is_fp8;
+            bool bf16_head = metal_strategy_is_compact(strategy) && i == 0;
+            size_t element_bytes = metal_strategy_weight_elem_bytes(strategy, i, is_fp8);
             owner->scales[i] = staged.weights[i].scale;
             owner->weights[i] = [owner->device
                 newBufferWithLength:staged.weights[i].elements * element_bytes
@@ -390,45 +411,70 @@ static int execute(lunelette_metal *context, const int64_t *ids, size_t count,
         owner->active_checkpoint = NULL;
         owner->endpoint_logits_valid = false;
         owner->valid = false;
-        if (count > 1 && owner->prefill_mode == LUNELETTE_METAL_PREFILL_MPS &&
-            lunelette_metal_mps_prepare(owner, count, error, capacity) != 0) {
+
+        /* Compact-mode transparent KV prefix reuse: if leading tokens match
+         * intact cached KV rows from a prior turn/chunk, skip recomputing them
+         * while always evaluating at least 1 suffix token for fresh logits. */
+        size_t skip = 0;
+        if (metal_strategy_is_compact(owner->memory.strategy) &&
+            owner->cached_length > owner->length && count > 1) {
+            size_t limit = owner->cached_length - owner->length;
+            if (limit > count - 1) {
+                limit = count - 1;
+            }
+            while (skip < limit && ids[skip] == owner->cached_ids[owner->length + skip]) {
+                skip++;
+            }
+        }
+        size_t exec_base = owner->length + skip;
+        const int64_t *exec_ids = ids + skip;
+        size_t exec_count = count - skip;
+        owner->length = exec_base;
+
+        if (exec_count > 1 && owner->prefill_mode == LUNELETTE_METAL_PREFILL_MPS &&
+            lunelette_metal_mps_prepare(owner, exec_count, error, capacity) != 0) {
+            owner->cached_length = 0;
             return -1;
         }
         float *input = owner->buffers[METAL_X].contents;
         const float *embedding = owner->weights[0].contents;
         uint32_t *positions = owner->buffers[METAL_POSITIONS].contents;
-        for (size_t i = 0; i < count; i++) {
+        for (size_t i = 0; i < exec_count; i++) {
             if (owner->memory.strategy == LUNELETTE_METAL_RESIDENT_FP32) {
                 memcpy(input + i * LUNELETTE_MODEL_HIDDEN,
-                    embedding + (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN,
+                    embedding + (size_t)exec_ids[i] * LUNELETTE_MODEL_HIDDEN,
                     LUNELETTE_MODEL_HIDDEN * sizeof(float));
             } else {
                 const unsigned char *row = (const unsigned char *)embedding +
-                    (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN * 2;
+                    (size_t)exec_ids[i] * LUNELETTE_MODEL_HIDDEN * 2;
                 for (size_t column = 0; column < LUNELETTE_MODEL_HIDDEN; column++) {
                     input[i * LUNELETTE_MODEL_HIDDEN + column] = st_bf16_to_f32(
                         (uint16_t)(row[2 * column] | (unsigned)row[2 * column + 1] << 8));
                 }
             }
-            positions[i] = (uint32_t)(owner->length + i);
+            positions[i] = (uint32_t)(exec_base + i);
             if (lunelette_metal_yarn(positions[i],
                     (float *)owner->buffers[METAL_COS].contents + i * LUNELETTE_MODEL_HEAD_DIM,
                     (float *)owner->buffers[METAL_SIN].contents + i * LUNELETTE_MODEL_HEAD_DIM)) {
+                owner->cached_length = 0;
                 snprintf(error, capacity, "Metal position out of range; reset required");
                 return -1;
             }
         }
         id<MTLCommandBuffer> command = [owner->queue commandBuffer];
         if (!command) {
+            owner->cached_length = 0;
             snprintf(error, capacity, "Metal command allocation failed; reset required");
             return -1;
         }
-        if (lunelette_metal_encode(owner, command, count, error, capacity) != 0) {
+        if (lunelette_metal_encode(owner, command, exec_count, error, capacity) != 0) {
+            owner->cached_length = 0;
             return -1;
         }
         [command commit];
         [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted) {
+            owner->cached_length = 0;
             snprintf(error, capacity, "Metal execution failed; reset required: %s",
                 command.error ? command.error.localizedDescription.UTF8String : "unknown command failure");
             return -1;
@@ -436,11 +482,22 @@ static int execute(lunelette_metal *context, const int64_t *ids, size_t count,
         const float *output = owner->buffers[METAL_LOGITS].contents;
         for (size_t i = 0; i < LUNELETTE_MODEL_VOCAB; i++) {
             if (!isfinite(output[i])) {
+                owner->cached_length = 0;
                 snprintf(error, capacity, "Metal nonfinite logit %zu; reset required", i);
                 return -1;
             }
         }
-        owner->length += count;
+        owner->length = exec_base + exec_count;
+        if (metal_strategy_is_compact(owner->memory.strategy)) {
+            bool tail_matched = owner->length <= owner->cached_length &&
+                memcmp(owner->cached_ids + exec_base, exec_ids,
+                    exec_count * sizeof(int64_t)) == 0;
+            if (!tail_matched) {
+                memcpy(owner->cached_ids + exec_base, exec_ids,
+                    exec_count * sizeof(int64_t));
+                owner->cached_length = owner->length;
+            }
+        }
         owner->valid = true;
         owner->endpoint_logits_valid = true;
         owner->active_checkpoint = checkpoint;
@@ -459,6 +516,116 @@ int lunelette_metal_decode(lunelette_metal *context, int64_t token,
     const float **logits, char *error, size_t capacity)
 {
     return execute(context, &token, 1, false, logits, error, capacity);
+}
+
+int lunelette_metal_verify_greedy(lunelette_metal *context, const int64_t *ids,
+    size_t count, int64_t eos_token, int64_t *next_tokens, size_t *produced_out,
+    char *error, size_t capacity)
+{
+    char fallback[512];
+    if (!error || !capacity) {
+        error = fallback;
+        capacity = sizeof fallback;
+    }
+    if (produced_out) {
+        *produced_out = 0;
+    }
+    LuneletteMetalOwner *owner = get_owner(context);
+    if (!owner || !ids || !next_tokens || !produced_out || !count || count > 8 ||
+        count > owner->limits.block || count > owner->limits.context ||
+        !owner->valid || !owner->length || owner->length > owner->limits.context - count ||
+        !metal_strategy_is_compact(owner->memory.strategy)) {
+        snprintf(error, capacity, "Metal verify rejected: require compact strategy, nonempty "
+            "prefix, and 1..8 valid IDs within context");
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (ids[i] < 0 || ids[i] >= LUNELETTE_MODEL_VOCAB) {
+            snprintf(error, capacity, "Metal verify invalid token ID at position %zu", i);
+            return -1;
+        }
+    }
+    @autoreleasepool {
+        lunelette_metal_checkpoint *checkpoint = owner->active_checkpoint;
+        owner->active_checkpoint = NULL;
+        owner->endpoint_logits_valid = false;
+        owner->valid = false;
+
+        float *input = owner->buffers[METAL_X].contents;
+        const unsigned char *embedding = owner->weights[0].contents;
+        uint32_t *positions = owner->buffers[METAL_POSITIONS].contents;
+        for (size_t i = 0; i < count; i++) {
+            const unsigned char *row = embedding + (size_t)ids[i] * LUNELETTE_MODEL_HIDDEN * 2;
+            for (size_t col = 0; col < LUNELETTE_MODEL_HIDDEN; col++) {
+                input[i * LUNELETTE_MODEL_HIDDEN + col] = st_bf16_to_f32(
+                    (uint16_t)(row[2 * col] | (unsigned)row[2 * col + 1] << 8));
+            }
+            positions[i] = (uint32_t)(owner->length + i);
+            if (lunelette_metal_yarn(positions[i],
+                    (float *)owner->buffers[METAL_COS].contents + i * LUNELETTE_MODEL_HEAD_DIM,
+                    (float *)owner->buffers[METAL_SIN].contents + i * LUNELETTE_MODEL_HEAD_DIM)) {
+                snprintf(error, capacity, "Metal verify position out of range; reset required");
+                return -1;
+            }
+        }
+        id<MTLCommandBuffer> command = [owner->queue commandBuffer];
+        if (!command) {
+            snprintf(error, capacity, "Metal verify command allocation failed; reset required");
+            return -1;
+        }
+        if (lunelette_metal_encode_verify(owner, command, count, error, capacity) != 0) {
+            owner->cached_length = 0;
+            return -1;
+        }
+        [command commit];
+        [command waitUntilCompleted];
+        if (command.status != MTLCommandBufferStatusCompleted) {
+            owner->cached_length = 0;
+            snprintf(error, capacity, "Metal verify execution failed; reset required: %s",
+                command.error ? command.error.localizedDescription.UTF8String : "unknown failure");
+            return -1;
+        }
+
+        const float *batch_logits = owner->buffers[METAL_ACT_F16].contents;
+        size_t produced = 0;
+        for (size_t j = 0; j < count; j++) {
+            const float *row = batch_logits + j * LUNELETTE_MODEL_VOCAB;
+            int64_t best_id = 0;
+            float best_val = row[0];
+            if (!isfinite(best_val)) {
+                snprintf(error, capacity, "Metal verify nonfinite logit at step %zu; reset required", j);
+                return -1;
+            }
+            for (size_t v = 1; v < LUNELETTE_MODEL_VOCAB; v++) {
+                float val = row[v];
+                if (!isfinite(val)) {
+                    snprintf(error, capacity, "Metal verify nonfinite logit %zu at step %zu; reset required",
+                        v, j);
+                    return -1;
+                }
+                if (val > best_val) {
+                    best_val = val;
+                    best_id = (int64_t)v;
+                }
+            }
+            next_tokens[j] = best_id;
+            produced = j + 1;
+            if (best_id == eos_token || j + 1 == count || best_id != ids[j + 1]) {
+                break;
+            }
+        }
+        memcpy(owner->buffers[METAL_LOGITS].contents,
+            batch_logits + (produced - 1) * LUNELETTE_MODEL_VOCAB,
+            LUNELETTE_MODEL_VOCAB * sizeof(float));
+        memcpy(owner->cached_ids + owner->length, ids, produced * sizeof(int64_t));
+        owner->length += produced;
+        owner->cached_length = owner->length;
+        owner->valid = true;
+        owner->endpoint_logits_valid = true;
+        owner->active_checkpoint = checkpoint;
+        *produced_out = produced;
+        return 0;
+    }
 }
 
 int lunelette_metal_get_memory(const lunelette_metal *context, lunelette_metal_memory *memory)

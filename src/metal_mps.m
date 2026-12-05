@@ -6,25 +6,31 @@
 @implementation LuneletteMPSCache
 @end
 
-MPSMatrix *lunelette_metal_mps_view(id<MTLBuffer> buffer, size_t rows, size_t columns)
+static MPSMatrix *mps_view_typed(id<MTLBuffer> buffer, size_t rows, size_t columns,
+    MPSDataType dtype, size_t elem_bytes)
 {
-    /* Validate before invoking MPS: malformed descriptors may raise exceptions.
-     * Runtime dimensions are bounded constants, but check byte arithmetic too. */
-    if (!buffer || !rows || !columns || columns > SIZE_MAX / sizeof(float) ||
-        rows > SIZE_MAX / (columns * sizeof(float)) ||
-        rows * columns * sizeof(float) > buffer.length) {
+    if (!buffer || !rows || !columns || !elem_bytes || columns > SIZE_MAX / elem_bytes ||
+        rows > SIZE_MAX / (columns * elem_bytes) ||
+        rows * columns * elem_bytes > buffer.length) {
         return nil;
     }
     MPSMatrixDescriptor *descriptor = [MPSMatrixDescriptor matrixDescriptorWithRows:rows
-        columns:columns rowBytes:columns * sizeof(float) dataType:MPSDataTypeFloat32];
+        columns:columns rowBytes:columns * elem_bytes dataType:dtype];
     if (!descriptor) {
         return nil;
     }
     return [[MPSMatrix alloc] initWithBuffer:buffer descriptor:descriptor];
 }
 
-MPSMatrixMultiplication *lunelette_metal_mps_kernel(id<MTLDevice> device,
-    size_t count, size_t rows, size_t columns)
+MPSMatrix *lunelette_metal_mps_view(id<MTLBuffer> buffer, size_t rows, size_t columns)
+{
+    /* Validate before invoking MPS: malformed descriptors may raise exceptions.
+     * Runtime dimensions are bounded constants, but check byte arithmetic too. */
+    return mps_view_typed(buffer, rows, columns, MPSDataTypeFloat32, sizeof(float));
+}
+
+static MPSMatrixMultiplication *mps_kernel_alpha(id<MTLDevice> device,
+    size_t count, size_t rows, size_t columns, double alpha)
 {
     if (!device || !MPSSupportsMTLDevice(device) || !count ||
         count > LUNELETTE_BLOCK_LIMIT || !rows ||
@@ -33,7 +39,13 @@ MPSMatrixMultiplication *lunelette_metal_mps_kernel(id<MTLDevice> device,
     }
     return [[MPSMatrixMultiplication alloc] initWithDevice:device transposeLeft:NO
         transposeRight:YES resultRows:count resultColumns:rows interiorColumns:columns
-        alpha:1.0 beta:0.0];
+        alpha:alpha beta:0.0];
+}
+
+MPSMatrixMultiplication *lunelette_metal_mps_kernel(id<MTLDevice> device,
+    size_t count, size_t rows, size_t columns)
+{
+    return mps_kernel_alpha(device, count, rows, columns, 1.0);
 }
 
 int lunelette_metal_mps_prepare(LuneletteMetalOwner *owner, size_t count,
@@ -44,7 +56,8 @@ int lunelette_metal_mps_prepare(LuneletteMetalOwner *owner, size_t count,
         snprintf(error, capacity, "MPS invalid device/prefill shape; reset required");
         return -1;
     }
-    if (old && old->count == count) {
+    bool compact_fp16 = metal_strategy_is_compact(owner->memory.strategy);
+    if (old && old->count == count && old->compact_fp16 == compact_fp16) {
         return 0;
     }
     const size_t slots[7] = {1, 2, 3, 4, 6, 7, 8};
@@ -63,6 +76,7 @@ int lunelette_metal_mps_prepare(LuneletteMetalOwner *owner, size_t count,
         goto failure;
     }
     next->count = count;
+    next->compact_fp16 = compact_fp16;
     for (size_t p = 0; p < 7; p++) {
         next->kernels[p] = lunelette_metal_mps_kernel(owner->device,
             count, rows[p], columns[p]);
@@ -71,17 +85,30 @@ int lunelette_metal_mps_prepare(LuneletteMetalOwner *owner, size_t count,
         }
         for (size_t layer = 0; layer < LUNELETTE_MODEL_LAYERS; layer++) {
             size_t weight = 2 + layer * LUNELETTE_MODEL_BLOCK_WEIGHTS + slots[p];
-            next->inputs[weight] = lunelette_metal_mps_view(owner->buffers[input[p]],
-                count, columns[p]);
-            next->weights[weight] = lunelette_metal_mps_view(
-                (owner->memory.strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
-                owner->memory.strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) ?
-                    owner->conversion_stage : owner->weights[weight],
-                rows[p], columns[p]);
-            next->outputs[weight] = lunelette_metal_mps_view(owner->buffers[output[p]],
-                count, rows[p]);
-            if (!next->inputs[weight] || !next->weights[weight] || !next->outputs[weight]) {
-                goto failure;
+            if (compact_fp16) {
+                if (!owner->buffers[input[p]] ||
+                    owner->buffers[input[p]].length < count * columns[p] * sizeof(float)) {
+                    goto failure;
+                }
+                next->inputs[weight] = mps_view_typed(owner->buffers[METAL_ACT_F16],
+                    count, columns[p], MPSDataTypeFloat16, 2);
+                next->weights[weight] = mps_view_typed(owner->conversion_stage,
+                    rows[p], columns[p], MPSDataTypeFloat16, 2);
+                next->outputs[weight] = lunelette_metal_mps_view(owner->buffers[output[p]],
+                    count, rows[p]);
+                if (!next->inputs[weight] || !next->weights[weight] || !next->outputs[weight]) {
+                    goto failure;
+                }
+            } else {
+                next->inputs[weight] = lunelette_metal_mps_view(owner->buffers[input[p]],
+                    count, columns[p]);
+                next->weights[weight] = lunelette_metal_mps_view(owner->weights[weight],
+                    rows[p], columns[p]);
+                next->outputs[weight] = lunelette_metal_mps_view(owner->buffers[output[p]],
+                    count, rows[p]);
+                if (!next->inputs[weight] || !next->weights[weight] || !next->outputs[weight]) {
+                    goto failure;
+                }
             }
         }
     }

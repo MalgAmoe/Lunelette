@@ -1,3 +1,4 @@
+#include "metal_options.h"
 #include "metal_plan.h"
 #include "metal_weights.h"
 #include <stdio.h>
@@ -171,6 +172,107 @@ int lunelette_metal_weights_load(lunelette_metal_weights *weights, size_t index,
     return st_load_bf16(&weights->file, tensor, out, count);
 }
 
+int lunelette_metal_weights_validate_fp8_buf(const lunelette_metal_weights *weights,
+    size_t index, const unsigned char *buf, size_t count, char *error, size_t capacity)
+{
+    const st_tensor *tensor = NULL;
+    const char *reason = "expected exact compact F8 element count and destination";
+    if (!weights || !buf || !count || index >= LUNELETTE_METAL_WEIGHT_COUNT) {
+        goto failure;
+    }
+    tensor = weights->weights[index].tensor;
+    if (!tensor || tensor->dtype != ST_F8_E4M3 ||
+        count != weights->weights[index].elements || tensor->end < tensor->begin ||
+        tensor->end - tensor->begin != count) {
+        goto failure;
+    }
+    float scale = weights->weights[index].scale;
+    reason = "compact scale must be positive FP32-normal widened BF16";
+    uint32_t bits;
+    memcpy(&bits, &scale, sizeof bits);
+    if (scale <= 0 || !isnormal(scale) || (bits & 65535u)) {
+        goto failure;
+    }
+    unsigned char allowed[256];
+    bool only_nan_rejected = true;
+    for (unsigned code = 0; code < 256; code++) {
+        float decoded = st_f8_e4m3_to_f32((unsigned char)code);
+        float product = decoded * scale;
+        allowed[code] = isfinite(product) && (decoded == 0 || isnormal(product));
+        if ((code & 0x7fu) != 0x7fu && !allowed[code]) {
+            only_nan_rejected = false;
+        }
+    }
+    size_t i = 0;
+    if (only_nan_rejected) {
+        /* Fast SWAR scan: a byte b has (b & 0x7f) == 0x7f iff ((b & 0x7f) + 1) sets bit 7. */
+        while (i + 8 <= count) {
+            uint64_t word;
+            memcpy(&word, buf + i, sizeof word);
+            uint64_t masked = word & 0x7f7f7f7f7f7f7f7fULL;
+            if (((masked + 0x0101010101010101ULL) & 0x8080808080808080ULL) != 0) {
+                for (size_t j = 0; j < 8; j++) {
+                    if (!allowed[buf[i + j]]) {
+                        if (error && capacity) {
+                            snprintf(error, capacity,
+                                "Metal compact tensor %s byte %zu code 0x%02x: "
+                                "NaN or non-normal/overflow reconstructed product (scale %.9g)",
+                                tensor->name, i + j, buf[i + j], scale);
+                        }
+                        return -1;
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    for (; i < count; i++) {
+        if (!allowed[buf[i]]) {
+            if (error && capacity) {
+                snprintf(error, capacity, "Metal compact tensor %s byte %zu code 0x%02x: "
+                    "NaN or non-normal/overflow reconstructed product (scale %.9g)",
+                    tensor->name, i, buf[i], scale);
+            }
+            return -1;
+        }
+    }
+    return 0;
+failure:
+    if (error && capacity) {
+        snprintf(error, capacity, "Metal compact tensor %s: %s",
+            tensor ? tensor->name : "(invalid index)", reason);
+    }
+    return -1;
+}
+
+int lunelette_metal_weights_validate_bf16_buf(const unsigned char *buf, size_t count)
+{
+    if (!buf && count) {
+        return -1;
+    }
+    size_t i = 0;
+#if defined(__LITTLE_ENDIAN__) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    /* Little-endian BF16 in uint64_t: each 16-bit lane has exponent bits at 0x7f80.
+     * Adding 0x0080 to (lane & 0x7f80) sets bit 15 (0x8000) iff all 8 exponent bits are 1. */
+    while (i + 4 <= count) {
+        uint64_t word;
+        memcpy(&word, buf + i * 2, sizeof word);
+        uint64_t exp_bits = word & 0x7f807f807f807f80ULL;
+        if (((exp_bits + 0x0080008000800080ULL) & 0x8000800080008000ULL) != 0) {
+            return -1;
+        }
+        i += 4;
+    }
+#endif
+    for (; i < count; i++) {
+        unsigned bits = buf[2 * i] | (unsigned)buf[2 * i + 1] << 8;
+        if ((bits & 0x7f80u) == 0x7f80u) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int lunelette_metal_weights_load_raw(lunelette_metal_weights *weights, size_t index,
     unsigned char *out, size_t count, char *error, size_t capacity)
 {
@@ -192,36 +294,11 @@ int lunelette_metal_weights_load_raw(lunelette_metal_weights *weights, size_t in
     if (scale <= 0 || !isnormal(scale) || (bits & 65535u)) {
         goto failure;
     }
-    unsigned char allowed[256];
-    for (unsigned code = 0; code < 256; code++) {
-        float decoded = st_f8_e4m3_to_f32((unsigned char)code);
-        float product = decoded * scale;
-        allowed[code] = isfinite(product) && (decoded == 0 || isnormal(product));
+    reason = "compact bounded payload read failed";
+    if (st_read(&weights->file, tensor, 0, out, count)) {
+        goto failure;
     }
-    unsigned char bytes[65536];
-    for (size_t offset = 0; offset < count;) {
-        size_t chunk = count - offset;
-        if (chunk > sizeof bytes) {
-            chunk = sizeof bytes;
-        }
-        reason = "compact bounded payload read failed";
-        if (st_read(&weights->file, tensor, offset, bytes, chunk)) {
-            goto failure;
-        }
-        for (size_t i = 0; i < chunk; i++) {
-            if (!allowed[bytes[i]]) {
-                if (error && capacity) {
-                    snprintf(error, capacity, "Metal compact tensor %s byte %zu code 0x%02x: "
-                        "NaN or non-normal/overflow reconstructed product (scale %.9g)",
-                        tensor->name, offset + i, bytes[i], scale);
-                }
-                return -1;
-            }
-        }
-        memcpy(out + offset, bytes, chunk);
-        offset += chunk;
-    }
-    return 0;
+    return lunelette_metal_weights_validate_fp8_buf(weights, index, out, count, error, capacity);
 failure:
     if (error && capacity) {
         snprintf(error, capacity, "Metal compact tensor %s: %s",
@@ -240,25 +317,13 @@ int lunelette_metal_weights_load_bf16_raw(lunelette_metal_weights *weights,
         tensor->end < tensor->begin || tensor->end - tensor->begin != count * 2) {
         goto failure;
     }
-    unsigned char bytes[65536];
-    for (size_t offset = 0; offset < count;) {
-        size_t chunk = count - offset;
-        if (chunk > sizeof bytes / 2) {
-            chunk = sizeof bytes / 2;
-        }
-        reason = "bounded BF16 payload read failed";
-        if (st_read(&weights->file, tensor, (uint64_t)offset * 2, bytes, chunk * 2)) {
-            goto failure;
-        }
-        for (size_t i = 0; i < chunk; i++) {
-            unsigned bits = bytes[2 * i] | (unsigned)bytes[2 * i + 1] << 8;
-            if ((bits & 0x7f80u) == 0x7f80u) {
-                reason = "nonfinite BF16 embedding payload";
-                goto failure;
-            }
-        }
-        memcpy(out + offset * 2, bytes, chunk * 2);
-        offset += chunk;
+    reason = "bounded BF16 payload read failed";
+    if (st_read(&weights->file, tensor, 0, out, count * 2)) {
+        goto failure;
+    }
+    if (lunelette_metal_weights_validate_bf16_buf(out, count) != 0) {
+        reason = "nonfinite BF16 embedding payload";
+        goto failure;
     }
     return 0;
 failure:
@@ -289,14 +354,13 @@ int lunelette_metal_weights_account_configured(const lunelette_metal_weights *we
             (tensor->dtype != ST_F8_E4M3 && tensor->dtype != ST_BF16)) {
             return -1;
         }
-        bool compact = (strategy == LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC ||
-                strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP) &&
-            tensor->dtype == ST_F8_E4M3;
-        bool bf16_head = strategy != LUNELETTE_METAL_RESIDENT_FP32 && i == 0;
+        bool is_fp8 = tensor->dtype == ST_F8_E4M3;
+        bool compact = metal_strategy_is_compact(strategy) && is_fp8;
+        bool bf16_head = metal_strategy_is_compact(strategy) && i == 0;
         if (bf16_head && tensor->dtype != ST_BF16) {
             return -1;
         }
-        uint64_t bytes = count * (compact ? 1 : (bf16_head ? 2 : sizeof(float)));
+        uint64_t bytes = count * metal_strategy_weight_elem_bytes(strategy, i, is_fp8);
         if (bytes > UINT64_MAX - result.weight_bytes) {
             return -1;
         }

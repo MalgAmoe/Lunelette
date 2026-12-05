@@ -66,6 +66,112 @@ static int metal_next(void *context, const int64_t *ids, size_t count,
     return 0;
 }
 
+static size_t find_ngram_draft(const int64_t *history, size_t len,
+    int64_t eos_token, int64_t *draft, size_t max_draft)
+{
+    if (!max_draft || len < 4) {
+        return 0;
+    }
+    for (size_t n = 4; n >= 3; n--) {
+        if (len <= n) {
+            continue;
+        }
+        const int64_t *needle = history + (len - n);
+        for (size_t pos = len - n; pos-- > 0;) {
+            if (memcmp(history + pos, needle, n * sizeof(int64_t)) == 0) {
+                size_t avail = len - (pos + n);
+                size_t count = avail < max_draft ? avail : max_draft;
+                size_t out = 0;
+                for (size_t i = 0; i < count; i++) {
+                    int64_t tok = history[pos + n + i];
+                    if (tok < 0 || tok >= LUNELETTE_VOCAB_SIZE || tok == eos_token) {
+                        break;
+                    }
+                    draft[out++] = tok;
+                }
+                if (out > 0) {
+                    return out;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int generate_speculative_compact(lunelette_metal *metal, const int64_t *prompt_ids,
+    size_t prompt_count, const lunelette_generation_config *config,
+    lunelette_generation_result *result, char *error, size_t capacity)
+{
+    memset(result, 0, sizeof *result);
+    if (!metal || !prompt_ids || !prompt_count || prompt_count >= LUNELETTE_CONTEXT_LIMIT ||
+        !config || !config->max_new_tokens || config->max_new_tokens > LUNELETTE_CONTEXT_LIMIT) {
+        snprintf(error, capacity, "Invalid speculative generation arguments");
+        return -1;
+    }
+    int64_t history[LUNELETTE_CONTEXT_LIMIT];
+    memcpy(history, prompt_ids, prompt_count * sizeof(int64_t));
+    size_t history_len = prompt_count;
+
+    const float *logits = NULL;
+    if (lunelette_metal_prefill(metal, prompt_ids, prompt_count, &logits, error, capacity) != 0) {
+        return -1;
+    }
+    int64_t next_id = 0;
+    if (lunelette_select_greedy(logits, &next_id, error, capacity) != 0) {
+        return -1;
+    }
+    result->tokens[result->count++] = next_id;
+    history[history_len++] = next_id;
+    if (next_id == config->eos_token) {
+        result->stop = LUNELETTE_STOP_EOS;
+        return 0;
+    }
+
+    while (result->count < config->max_new_tokens && history_len < LUNELETTE_CONTEXT_LIMIT) {
+        size_t rem_budget = config->max_new_tokens - result->count;
+        size_t rem_ctx = LUNELETTE_CONTEXT_LIMIT - history_len;
+        size_t max_steps = rem_budget < rem_ctx ? rem_budget : rem_ctx;
+        size_t max_draft = max_steps > 1 ? (max_steps - 1 < 6 ? max_steps - 1 : 6) : 0;
+
+        int64_t batch[8];
+        batch[0] = history[history_len - 1];
+        size_t draft_len = find_ngram_draft(history, history_len, config->eos_token,
+            batch + 1, max_draft);
+
+        if (draft_len == 0) {
+            if (lunelette_metal_decode(metal, batch[0], &logits, error, capacity) != 0 ||
+                lunelette_select_greedy(logits, &next_id, error, capacity) != 0) {
+                return -1;
+            }
+            result->tokens[result->count++] = next_id;
+            history[history_len++] = next_id;
+            if (next_id == config->eos_token) {
+                result->stop = LUNELETTE_STOP_EOS;
+                return 0;
+            }
+        } else {
+            int64_t predicted[8];
+            size_t produced = 0;
+            if (lunelette_metal_verify_greedy(metal, batch, 1 + draft_len, config->eos_token,
+                    predicted, &produced, error, capacity) != 0 || produced == 0) {
+                return -1;
+            }
+            for (size_t i = 0; i < produced && result->count < config->max_new_tokens &&
+                    history_len < LUNELETTE_CONTEXT_LIMIT; i++) {
+                result->tokens[result->count++] = predicted[i];
+                history[history_len++] = predicted[i];
+                if (predicted[i] == config->eos_token) {
+                    result->stop = LUNELETTE_STOP_EOS;
+                    return 0;
+                }
+            }
+        }
+    }
+    result->stop = result->count >= config->max_new_tokens ?
+        LUNELETTE_STOP_LIMIT : LUNELETTE_STOP_CONTEXT;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
@@ -212,10 +318,20 @@ int main(int argc, char **argv)
         }
         metal = lunelette_metal_create_with_options(weights, &metal_options,
             error, sizeof error);
-        metal_generation generation = {metal, 0};
-        if (!metal || lunelette_generate_with_logits(metal_next, &generation, ids, count,
-                &config, &result, error, sizeof error) != 0) {
+        if (!metal) {
             goto cleanup;
+        }
+        if (metal_options.strategy != LUNELETTE_METAL_RESIDENT_FP32) {
+            if (generate_speculative_compact(metal, ids, count, &config, &result,
+                    error, sizeof error) != 0) {
+                goto cleanup;
+            }
+        } else {
+            metal_generation generation = {metal, 0};
+            if (lunelette_generate_with_logits(metal_next, &generation, ids, count,
+                    &config, &result, error, sizeof error) != 0) {
+                goto cleanup;
+            }
         }
     }
     uint32_t ordinary[LUNELETTE_CONTEXT_LIMIT];

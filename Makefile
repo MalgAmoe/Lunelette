@@ -117,15 +117,19 @@ $(BUILD)/metal_shader.h: src/metal_kernels.metal $(BUILD)/embed_shader
 	"$(abspath $(BUILD)/embed_shader)" $< > $@.tmp
 	mv $@.tmp $@
 
+$(BUILD)/metal_shader_fast.h: src/metal_kernels_fast.metal $(BUILD)/embed_shader
+	"$(abspath $(BUILD)/embed_shader)" $< lunelette_metal_shader_fast > $@.tmp
+	mv $@.tmp $@
+
 $(BUILD)/metal_%.o: src/metal_%.c $(METAL_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -ffp-contract=off -mmacosx-version-min=15.0 -c $< -o $@
 
-$(BUILD)/metal_%.o: src/metal_%.m $(METAL_HEADERS) $(BUILD)/metal_shader.h | $(BUILD)
+$(BUILD)/metal_%.o: src/metal_%.m $(METAL_HEADERS) $(BUILD)/metal_shader.h $(BUILD)/metal_shader_fast.h | $(BUILD)
 	$(CC) $(CPPFLAGS) -I$(BUILD) $(filter-out -std=c11,$(CFLAGS)) $(METAL_FLAGS) -c $< -o $@
 
 # Checkpoint allocation failure injection is confined to this test runtime object.
 METAL_TEST_OBJECTS = $(filter-out $(BUILD)/metal_runtime.o,$(METAL_OBJECTS)) $(BUILD)/test_metal_runtime.o
-$(BUILD)/test_metal_runtime.o: src/metal_runtime.m $(METAL_HEADERS) $(BUILD)/metal_shader.h | $(BUILD)
+$(BUILD)/test_metal_runtime.o: src/metal_runtime.m $(METAL_HEADERS) $(BUILD)/metal_shader.h $(BUILD)/metal_shader_fast.h | $(BUILD)
 	$(CC) $(CPPFLAGS) -I$(BUILD) $(filter-out -std=c11,$(CFLAGS)) $(METAL_FLAGS) -DLUNELETTE_METAL_CHECKPOINT_ALLOC=lunelette_test_checkpoint_alloc -c $< -o $@
 
 $(BUILD)/test_metal: tests/test_metal.m tests/rope_golden.h $(METAL_TEST_OBJECTS) $(METAL_HEADERS) src/model_facts.c src/safetensors.c
@@ -148,6 +152,13 @@ $(BUILD)/compare_metal: $(BUILD)/metal_snapshot.o tests/compare_metal.c tests/co
 
 $(BUILD)/lunelette: $(CLI_SOURCES) $(CLI_HEADERS) $(METAL_OBJECTS) include/metal.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(METAL_TARGET) $(CLI_SOURCES) $(METAL_OBJECTS) -o $@ $(LDLIBS) $(METAL_LIBS)
+
+$(BUILD)/bench_metal: tools/bench_metal.m $(METAL_OBJECTS) $(METAL_HEADERS) src/model_facts.c src/safetensors.c | $(BUILD)
+	$(CC) $(CPPFLAGS) -Isrc $(filter-out -std=c11,$(CFLAGS)) $(METAL_FLAGS) $(LDFLAGS) tools/bench_metal.m $(METAL_OBJECTS) src/model_facts.c src/safetensors.c -o $@ $(LDLIBS) $(METAL_LIBS)
+
+.PHONY: bench
+bench: $(BUILD)/bench_metal
+	./$(BUILD)/bench_metal
 else
 $(BUILD)/lunelette metal-test:
 	@echo 'The production runtime requires macOS 15+ and Apple Silicon; use core-test for portable host tests.' >&2
