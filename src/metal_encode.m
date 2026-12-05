@@ -23,10 +23,10 @@ static void encode_compute_op(LuneletteMetalOwner *owner, id<MTLComputeCommandEn
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    bool groups = operation == METAL_PROJECT || operation == METAL_PROJECT_BF16 ||
+    bool groups = operation == METAL_PROJECT ||
         operation == METAL_NORM || operation == METAL_SCORES;
     NSUInteger threads;
-    if (operation == METAL_PROJECT || operation == METAL_PROJECT_BF16) {
+    if (operation == METAL_PROJECT) {
         threads = (NSUInteger)x * z;
     } else if (operation == METAL_NORM) {
         threads = count;
@@ -288,108 +288,6 @@ static int encode_compact_projection(LuneletteMetalOwner *owner, id<MTLCommandBu
     return 0;
 }
 
-static int encode_layer_fast(LuneletteMetalOwner *owner, id<MTLCommandBuffer> command,
-    id<MTLComputeCommandEncoder> __strong *enc_slot, size_t layer, size_t count)
-{
-    size_t weight = 2 + layer * LUNELETTE_MODEL_BLOCK_WEIGHTS;
-    id<MTLBuffer> __strong *b = owner->buffers;
-    id<MTLComputeCommandEncoder> enc = ensure_encoder(command, enc_slot);
-    if (!enc) {
-        return -1;
-    }
-    encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight],
-        b[METAL_X], b[METAL_INPUT_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
-
-    if (encode_compact_projection(owner, command, enc_slot, weight + 1, METAL_INPUT_NORM,
-            METAL_Q, LUNELETTE_MODEL_QUERY, LUNELETTE_MODEL_HIDDEN, count, true) ||
-        encode_compact_projection(owner, command, enc_slot, weight + 2, METAL_INPUT_NORM,
-            METAL_K, LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count, false) ||
-        encode_compact_projection(owner, command, enc_slot, weight + 3, METAL_INPUT_NORM,
-            METAL_V, LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count, false)) {
-        return -1;
-    }
-
-    enc = ensure_encoder(command, enc_slot);
-    if (!enc) {
-        return -1;
-    }
-    encode_compute_op(owner, enc, METAL_ROPE, b[METAL_Q], b[METAL_COS],
-        b[METAL_ROTATED_Q], LUNELETTE_MODEL_QUERY, (uint32_t)count, 1, count, 0);
-
-    /* Fused K-RoPE + KV cache append (no blit encoder). */
-    {
-        id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ROPE_KV];
-        uint32_t dims[4] = {LUNELETTE_MODEL_KV, (uint32_t)count, 0, (uint32_t)owner->length};
-        [enc setComputePipelineState:pipe];
-        [enc setBuffer:b[METAL_K] offset:0 atIndex:0];
-        [enc setBuffer:b[METAL_COS] offset:0 atIndex:1];
-        [enc setBuffer:owner->keys[layer] offset:0 atIndex:2];
-        [enc setBytes:dims length:sizeof dims atIndex:3];
-        [enc setBuffer:b[METAL_SIN] offset:0 atIndex:4];
-        [enc setBuffer:b[METAL_V] offset:0 atIndex:5];
-        [enc setBuffer:owner->values[layer] offset:0 atIndex:6];
-        [enc dispatchThreads:MTLSizeMake((NSUInteger)LUNELETTE_MODEL_KV * count, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(pipe.maxTotalThreadsPerThreadgroup < 256 ?
-                pipe.maxTotalThreadsPerThreadgroup : 256, 1, 1)];
-    }
-
-    /* GQA-aware online-softmax FlashAttention (zero METAL_SCORE traffic). */
-    {
-        id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ATTN_FUSED];
-        uint32_t dims[4] = {(uint32_t)count, 0, 0, (uint32_t)owner->length};
-        [enc setComputePipelineState:pipe];
-        [enc setBuffer:b[METAL_ROTATED_Q] offset:0 atIndex:0];
-        [enc setBuffer:owner->keys[layer] offset:0 atIndex:1];
-        [enc setBuffer:b[METAL_ATTENTION] offset:0 atIndex:2];
-        [enc setBytes:dims length:sizeof dims atIndex:3];
-        [enc setBuffer:owner->values[layer] offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(count * LUNELETTE_MODEL_KV_HEADS, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    }
-
-    if (encode_compact_projection(owner, command, enc_slot, weight + 4, METAL_ATTENTION,
-            METAL_O, LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_QUERY, count, true)) {
-        return -1;
-    }
-
-    enc = ensure_encoder(command, enc_slot);
-    if (!enc) {
-        return -1;
-    }
-    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_X], b[METAL_O], b[METAL_RESIDUAL],
-        (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
-    encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight + 5],
-        b[METAL_RESIDUAL], b[METAL_POST_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
-
-    if (encode_compact_projection(owner, command, enc_slot, weight + 6, METAL_POST_NORM,
-            METAL_GATE, LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count, true) ||
-        encode_compact_projection(owner, command, enc_slot, weight + 7, METAL_POST_NORM,
-            METAL_UP, LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count, false)) {
-        return -1;
-    }
-    enc = ensure_encoder(command, enc_slot);
-    if (!enc) {
-        return -1;
-    }
-    /* Fused SiLU(gate) * up with fast math. */
-    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_GATE], b[METAL_UP], b[METAL_GATED],
-        (uint32_t)(count * LUNELETTE_MODEL_INNER), 3, 0, count, 0);
-
-    if (encode_compact_projection(owner, command, enc_slot, weight + 8, METAL_GATED,
-            METAL_DOWN, LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_INNER, count, true)) {
-        return -1;
-    }
-
-    enc = ensure_encoder(command, enc_slot);
-    if (!enc) {
-        return -1;
-    }
-    /* Residual 2 written directly into METAL_X (no blit encoder). */
-    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_RESIDUAL], b[METAL_DOWN], b[METAL_X],
-        (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
-    return 0;
-}
-
 static void encode_project_fp8_batch(LuneletteMetalOwner *owner,
     id<MTLComputeCommandEncoder> encoder, size_t weight, int input, int output,
     uint32_t rows, uint32_t cols, size_t count)
@@ -406,6 +304,127 @@ static void encode_project_fp8_batch(LuneletteMetalOwner *owner,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+static int encode_layer_compact(LuneletteMetalOwner *owner, id<MTLCommandBuffer> command,
+    id<MTLComputeCommandEncoder> __strong *enc_slot, size_t layer, size_t count, bool batched)
+{
+    size_t weight = 2 + layer * LUNELETTE_MODEL_BLOCK_WEIGHTS;
+    id<MTLBuffer> __strong *b = owner->buffers;
+    id<MTLComputeCommandEncoder> enc = ensure_encoder(command, enc_slot);
+    if (!enc) {
+        return -1;
+    }
+    encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight],
+        b[METAL_X], b[METAL_INPUT_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
+
+    if (batched) {
+        encode_project_fp8_batch(owner, enc, weight + 1, METAL_INPUT_NORM, METAL_Q,
+            LUNELETTE_MODEL_QUERY, LUNELETTE_MODEL_HIDDEN, count);
+        encode_project_fp8_batch(owner, enc, weight + 2, METAL_INPUT_NORM, METAL_K,
+            LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count);
+        encode_project_fp8_batch(owner, enc, weight + 3, METAL_INPUT_NORM, METAL_V,
+            LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count);
+    } else if (encode_compact_projection(owner, command, enc_slot, weight + 1, METAL_INPUT_NORM,
+            METAL_Q, LUNELETTE_MODEL_QUERY, LUNELETTE_MODEL_HIDDEN, count, true) ||
+        encode_compact_projection(owner, command, enc_slot, weight + 2, METAL_INPUT_NORM,
+            METAL_K, LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count, false) ||
+        encode_compact_projection(owner, command, enc_slot, weight + 3, METAL_INPUT_NORM,
+            METAL_V, LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count, false)) {
+        return -1;
+    }
+
+    enc = ensure_encoder(command, enc_slot);
+    if (!enc) {
+        return -1;
+    }
+    encode_compute_op(owner, enc, METAL_ROPE, b[METAL_Q], b[METAL_COS],
+        b[METAL_ROTATED_Q], LUNELETTE_MODEL_QUERY, (uint32_t)count, 1, count, 0);
+
+    /* Fused K-RoPE (FP32) + FP16 KV cache append (no blit encoder). */
+    {
+        id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ROPE_KV];
+        uint32_t dims[4] = {LUNELETTE_MODEL_KV, (uint32_t)count, 0, (uint32_t)owner->length};
+        [enc setComputePipelineState:pipe];
+        [enc setBuffer:b[METAL_K] offset:0 atIndex:0];
+        [enc setBuffer:b[METAL_COS] offset:0 atIndex:1];
+        [enc setBuffer:owner->keys[layer] offset:0 atIndex:2];
+        [enc setBytes:dims length:sizeof dims atIndex:3];
+        [enc setBuffer:b[METAL_SIN] offset:0 atIndex:4];
+        [enc setBuffer:b[METAL_V] offset:0 atIndex:5];
+        [enc setBuffer:owner->values[layer] offset:0 atIndex:6];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)LUNELETTE_MODEL_KV * count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(pipe.maxTotalThreadsPerThreadgroup < 256 ?
+                pipe.maxTotalThreadsPerThreadgroup : 256, 1, 1)];
+    }
+
+    /* GQA-aware online-softmax FlashAttention reading FP16 KV cache. */
+    {
+        id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ATTN_FUSED];
+        uint32_t dims[4] = {(uint32_t)count, 0, 0, (uint32_t)owner->length};
+        [enc setComputePipelineState:pipe];
+        [enc setBuffer:b[METAL_ROTATED_Q] offset:0 atIndex:0];
+        [enc setBuffer:owner->keys[layer] offset:0 atIndex:1];
+        [enc setBuffer:b[METAL_ATTENTION] offset:0 atIndex:2];
+        [enc setBytes:dims length:sizeof dims atIndex:3];
+        [enc setBuffer:owner->values[layer] offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(count * LUNELETTE_MODEL_KV_HEADS, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    if (batched) {
+        encode_project_fp8_batch(owner, enc, weight + 4, METAL_ATTENTION, METAL_O,
+            LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_QUERY, count);
+    } else if (encode_compact_projection(owner, command, enc_slot, weight + 4, METAL_ATTENTION,
+            METAL_O, LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_QUERY, count, true)) {
+        return -1;
+    }
+
+    enc = ensure_encoder(command, enc_slot);
+    if (!enc) {
+        return -1;
+    }
+    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_X], b[METAL_O], b[METAL_RESIDUAL],
+        (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
+    encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight + 5],
+        b[METAL_RESIDUAL], b[METAL_POST_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
+
+    if (batched) {
+        encode_project_fp8_batch(owner, enc, weight + 6, METAL_POST_NORM, METAL_GATE,
+            LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count);
+        encode_project_fp8_batch(owner, enc, weight + 7, METAL_POST_NORM, METAL_UP,
+            LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count);
+    } else if (encode_compact_projection(owner, command, enc_slot, weight + 6, METAL_POST_NORM,
+            METAL_GATE, LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count, true) ||
+        encode_compact_projection(owner, command, enc_slot, weight + 7, METAL_POST_NORM,
+            METAL_UP, LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count, false)) {
+        return -1;
+    }
+
+    enc = ensure_encoder(command, enc_slot);
+    if (!enc) {
+        return -1;
+    }
+    /* Fused SiLU(gate) * up with fast math. */
+    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_GATE], b[METAL_UP], b[METAL_GATED],
+        (uint32_t)(count * LUNELETTE_MODEL_INNER), 3, 0, count, 0);
+
+    if (batched) {
+        encode_project_fp8_batch(owner, enc, weight + 8, METAL_GATED, METAL_DOWN,
+            LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_INNER, count);
+    } else if (encode_compact_projection(owner, command, enc_slot, weight + 8, METAL_GATED,
+            METAL_DOWN, LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_INNER, count, true)) {
+        return -1;
+    }
+
+    enc = ensure_encoder(command, enc_slot);
+    if (!enc) {
+        return -1;
+    }
+    /* Residual 2 written directly into METAL_X (no blit encoder). */
+    encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_RESIDUAL], b[METAL_DOWN], b[METAL_X],
+        (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
+    return 0;
+}
+
 int lunelette_metal_encode_verify(LuneletteMetalOwner *owner, id<MTLCommandBuffer> command,
     size_t count, char *error, size_t capacity)
 {
@@ -416,68 +435,23 @@ int lunelette_metal_encode_verify(LuneletteMetalOwner *owner, id<MTLCommandBuffe
         snprintf(error, capacity, "Metal verify encode requires compact strategy and 1..8 tokens");
         return -1;
     }
-    id<MTLComputeCommandEncoder> enc = [command computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = nil;
+    for (size_t layer = 0; layer < LUNELETTE_MODEL_LAYERS; layer++) {
+        if (encode_layer_compact(owner, command, &enc, layer, count, true) != 0) {
+            if (enc) {
+                [enc endEncoding];
+            }
+            snprintf(error, capacity, "Metal verify encoder failed in layer %zu; reset required",
+                layer);
+            return -1;
+        }
+    }
+    enc = ensure_encoder(command, &enc);
     if (!enc) {
-        snprintf(error, capacity, "Metal verify encoder creation failed; reset required");
+        snprintf(error, capacity, "Metal verify final encoder failed; reset required");
         return -1;
     }
     id<MTLBuffer> __strong *b = owner->buffers;
-    for (size_t layer = 0; layer < LUNELETTE_MODEL_LAYERS; layer++) {
-        size_t weight = 2 + layer * LUNELETTE_MODEL_BLOCK_WEIGHTS;
-        encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight],
-            b[METAL_X], b[METAL_INPUT_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
-        encode_project_fp8_batch(owner, enc, weight + 1, METAL_INPUT_NORM, METAL_Q,
-            LUNELETTE_MODEL_QUERY, LUNELETTE_MODEL_HIDDEN, count);
-        encode_project_fp8_batch(owner, enc, weight + 2, METAL_INPUT_NORM, METAL_K,
-            LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count);
-        encode_project_fp8_batch(owner, enc, weight + 3, METAL_INPUT_NORM, METAL_V,
-            LUNELETTE_MODEL_KV, LUNELETTE_MODEL_HIDDEN, count);
-        encode_compute_op(owner, enc, METAL_ROPE, b[METAL_Q], b[METAL_COS],
-            b[METAL_ROTATED_Q], LUNELETTE_MODEL_QUERY, (uint32_t)count, 1, count, 0);
-        {
-            id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ROPE_KV];
-            uint32_t dims[4] = {LUNELETTE_MODEL_KV, (uint32_t)count, 0, (uint32_t)owner->length};
-            [enc setComputePipelineState:pipe];
-            [enc setBuffer:b[METAL_K] offset:0 atIndex:0];
-            [enc setBuffer:b[METAL_COS] offset:0 atIndex:1];
-            [enc setBuffer:owner->keys[layer] offset:0 atIndex:2];
-            [enc setBytes:dims length:sizeof dims atIndex:3];
-            [enc setBuffer:b[METAL_SIN] offset:0 atIndex:4];
-            [enc setBuffer:b[METAL_V] offset:0 atIndex:5];
-            [enc setBuffer:owner->values[layer] offset:0 atIndex:6];
-            [enc dispatchThreads:MTLSizeMake((NSUInteger)LUNELETTE_MODEL_KV * count, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(pipe.maxTotalThreadsPerThreadgroup < 256 ?
-                    pipe.maxTotalThreadsPerThreadgroup : 256, 1, 1)];
-        }
-        {
-            id<MTLComputePipelineState> pipe = owner->pipelines[METAL_ATTN_FUSED];
-            uint32_t dims[4] = {(uint32_t)count, 0, 0, (uint32_t)owner->length};
-            [enc setComputePipelineState:pipe];
-            [enc setBuffer:b[METAL_ROTATED_Q] offset:0 atIndex:0];
-            [enc setBuffer:owner->keys[layer] offset:0 atIndex:1];
-            [enc setBuffer:b[METAL_ATTENTION] offset:0 atIndex:2];
-            [enc setBytes:dims length:sizeof dims atIndex:3];
-            [enc setBuffer:owner->values[layer] offset:0 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(count * LUNELETTE_MODEL_KV_HEADS, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        }
-        encode_project_fp8_batch(owner, enc, weight + 4, METAL_ATTENTION, METAL_O,
-            LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_QUERY, count);
-        encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_X], b[METAL_O], b[METAL_RESIDUAL],
-            (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
-        encode_compute_op(owner, enc, METAL_NORM, owner->weights[weight + 5],
-            b[METAL_RESIDUAL], b[METAL_POST_NORM], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
-        encode_project_fp8_batch(owner, enc, weight + 6, METAL_POST_NORM, METAL_GATE,
-            LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count);
-        encode_project_fp8_batch(owner, enc, weight + 7, METAL_POST_NORM, METAL_UP,
-            LUNELETTE_MODEL_INNER, LUNELETTE_MODEL_HIDDEN, count);
-        encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_GATE], b[METAL_UP], b[METAL_GATED],
-            (uint32_t)(count * LUNELETTE_MODEL_INNER), 3, 0, count, 0);
-        encode_project_fp8_batch(owner, enc, weight + 8, METAL_GATED, METAL_DOWN,
-            LUNELETTE_MODEL_HIDDEN, LUNELETTE_MODEL_INNER, count);
-        encode_compute_op(owner, enc, METAL_ELEMENT_FAST, b[METAL_RESIDUAL], b[METAL_DOWN], b[METAL_X],
-            (uint32_t)(count * LUNELETTE_MODEL_HIDDEN), 0, 0, count, 0);
-    }
     encode_compute_op(owner, enc, METAL_NORM, owner->weights[1],
         b[METAL_X], b[METAL_FINAL], LUNELETTE_MODEL_HIDDEN, 0, 0, count, 0);
     {
@@ -506,7 +480,7 @@ int lunelette_metal_encode(LuneletteMetalOwner *owner, id<MTLCommandBuffer> comm
     if (metal_strategy_is_compact(owner->memory.strategy)) {
         id<MTLComputeCommandEncoder> enc = nil;
         for (size_t layer = 0; layer < LUNELETTE_MODEL_LAYERS; layer++) {
-            if (encode_layer_fast(owner, command, &enc, layer, count) != 0) {
+            if (encode_layer_compact(owner, command, &enc, layer, count, false) != 0) {
                 if (enc) {
                     [enc endEncoding];
                 }

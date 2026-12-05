@@ -8,7 +8,7 @@ import unittest
 
 class LookupTable(unittest.TestCase):
     def test_exact_finite_codes(self):
-        source = (Path(__file__).resolve().parents[1] / 'src/metal_kernels.metal').read_text()
+        source = (Path(__file__).resolve().parents[1] / 'src/metal_kernels_fast.metal').read_text()
         body = source.split('constant float fp8_values[256] = {', 1)[1].split('};', 1)[0]
         body = re.sub(r'/\*.*?\*/', '', body, flags=re.S)
         literals = [x.strip() for x in body.split(',') if x.strip()]

@@ -18,6 +18,7 @@ This optional workflow builds the native server, then runs the existing C/CLI/GP
 |---|---|
 | `host-test` (`core-test`) | C compiler, Git/POSIX shell fixture tools, host/protocol code; no Metal execution, weights, supplied tokenizer or Python |
 | `gpu-test` (`metal-test`) | macOS/Metal; synthetic GPU and frozen native arithmetic checks, no weights |
+| `bench` | macOS/Metal; model-free synthetic 3.83 GB compact load/decode/prefill benchmark (`tools/bench_metal.m`), no weights |
 | `test` | Host + GPU + CLI parser tests; Python-free and model-free, **not GPU-free** |
 | `python-test` | Python 3 standard library; workload/adapter, replay comparator, FP8 lookup-table and Unicode-generator admission unit checks |
 | `interactive-test` | Builds deterministic test server; Python adapter checks including loopback sockets |

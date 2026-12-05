@@ -15,20 +15,6 @@ static id<MTLBuffer> buffer(id<MTLDevice> device, size_t bytes)
     return result;
 }
 
-static int equal_words(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t words)
-{
-    const float *a = actual.contents, *b = expected.contents;
-    for (size_t i = 0; i < words; i++) {
-        uint32_t aa, bb;
-        memcpy(&aa, a + i, sizeof aa);
-        memcpy(&bb, b + i, sizeof bb);
-        if (!isfinite(a[i]) || !isfinite(b[i]) || aa != bb) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static float compare_close(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t words)
 {
     const float *a = actual.contents, *b = expected.contents;
@@ -44,11 +30,6 @@ static float compare_close(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t 
     return max_abs;
 }
 
-static void compare(id<MTLBuffer> actual, id<MTLBuffer> expected, size_t words)
-{
-    CHECK(equal_words(actual, expected, words));
-}
-
 static void capture(id<MTLCommandBuffer> command, id<MTLBuffer> source,
     id<MTLBuffer> destination, size_t bytes)
 {
@@ -58,58 +39,45 @@ static void capture(id<MTLCommandBuffer> command, id<MTLBuffer> source,
     [encoder endEncoding];
 }
 
-static void test_conversion_tail(LuneletteMetalOwner *owner)
+static void test_conversion_f16_tail(LuneletteMetalOwner *owner)
 {
     const size_t count = 257;
     id<MTLBuffer> packed = buffer(owner->device, count);
-    id<MTLBuffer> stage = buffer(owner->device, (count + 4) * sizeof(float));
-    id<MTLBuffer> reference = buffer(owner->device, count * sizeof(float));
+    id<MTLBuffer> stage = buffer(owner->device, (count + 4) * sizeof(__fp16));
     unsigned char original[257];
-    float scale = st_bf16_to_f32(0x39fb);
-    float *expected = reference.contents;
+    __fp16 expected[257];
     for (size_t i = 0; i < count; i++) {
         unsigned code = (unsigned)(i % 254);
         code += code >= 127;
         original[i] = (unsigned char)code;
-        expected[i] = st_f8_e4m3_to_f32(original[i]) * scale;
+        expected[i] = (__fp16)st_f8_e4m3_to_f32(original[i]);
     }
     memcpy(packed.contents, original, count);
     memset(stage.contents, 0x5a, stage.length);
     id<MTLCommandBuffer> command = [owner->queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
     CHECK(encoder);
-    [encoder setComputePipelineState:owner->pipelines[METAL_CONVERT_FP8]];
+    [encoder setComputePipelineState:owner->pipelines[METAL_CONVERT_FP8_F16]];
     [encoder setBuffer:packed offset:0 atIndex:0];
-    [encoder setBytes:&scale length:sizeof scale atIndex:1];
     [encoder setBuffer:stage offset:0 atIndex:2];
     uint32_t dims[4] = {1, count, 0, 0};
     [encoder setBytes:dims length:sizeof dims atIndex:3];
-    [encoder dispatchThreads:MTLSizeMake(count + 4, 1, 1)
+    [encoder dispatchThreads:MTLSizeMake((count + 3) / 4, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [encoder endEncoding];
     [command commit];
     [command waitUntilCompleted];
     CHECK(command.status == MTLCommandBufferStatusCompleted);
-    compare(stage, reference, count);
-    float saved = expected[1];
-    expected[1] = saved + 1;
-    CHECK(!equal_words(stage, reference, count));
-    expected[1] = NAN;
-    CHECK(!equal_words(stage, reference, count));
-    expected[1] = saved;
-    compare(stage, reference, count);
+    CHECK(!memcmp(stage.contents, expected, count * sizeof(__fp16)));
     CHECK(!memcmp(packed.contents, original, count));
-    CHECK(scale == st_bf16_to_f32(0x39fb));
-    for (size_t i = count * sizeof(float); i < stage.length; i++) {
+    for (size_t i = count * sizeof(__fp16); i < stage.length; i++) {
         CHECK(((unsigned char *)stage.contents)[i] == 0x5a);
     }
-    puts("compact conversion: all 254 finite codes, signed zero, tail, guards PASS");
+    puts("compact FP16 conversion: all 254 finite codes, signed zero, tail, guards PASS");
 }
 
-/* Direct production pipelines with awkward dimensions: compare every output bit,
- * not a reduced statistic or a relaxed tolerance. Each finite code appears in
- * both row and column positions, including both signed zeros. */
-static void test_scalar_lookup(LuneletteMetalOwner *owner)
+/* Direct production project_fp8_fast with awkward dimensions and extreme scales. */
+static void test_fast_fp8_tails(LuneletteMetalOwner *owner)
 {
     const uint32_t columns[] = {1, 7, 31, 33, 257};
     const float scales[] = {1.0f, 0x1.f6p-12f, 0x1.02p+5f, 0x1p-110f, 0x1p+100f};
@@ -117,46 +85,50 @@ static void test_scalar_lookup(LuneletteMetalOwner *owner)
         uint32_t cols = columns[c], rows = 259;
         id<MTLBuffer> packed = buffer(owner->device, rows * cols);
         id<MTLBuffer> input = buffer(owner->device, cols * sizeof(float));
-        id<MTLBuffer> outputs[2] = {buffer(owner->device, (rows + 4) * 4),
-            buffer(owner->device, (rows + 4) * 4)};
+        id<MTLBuffer> output = buffer(owner->device, (rows + 4) * sizeof(float));
+        id<MTLBuffer> expected = buffer(owner->device, rows * sizeof(float));
+        unsigned char *wp = packed.contents;
+        float *xp = input.contents;
         for (size_t i = 0; i < rows * cols; i++) {
             unsigned code = (unsigned)(i % 254);
-            ((unsigned char *)packed.contents)[i] = (unsigned char)(code + (code >= 127));
+            wp[i] = (unsigned char)(code + (code >= 127));
         }
         for (size_t i = 0; i < cols; i++) {
-            ((float *)input.contents)[i] = (float)((int)(i % 17) - 8) / 16.0f;
+            xp[i] = (float)((int)(i % 17) - 8) / 16.0f;
         }
-        for (size_t scale = 0; scale < sizeof scales / sizeof scales[0]; scale++) {
-            id<MTLCommandBuffer> command = [owner->queue commandBuffer];
-            for (size_t candidate = 0; candidate < 2; candidate++) {
-                memset(outputs[candidate].contents, 0x5a, outputs[candidate].length);
-                int operation = candidate ? METAL_PROJECT_FP8_LOOKUP : METAL_PROJECT_FP8;
-                id<MTLComputePipelineState> pipeline = owner->pipelines[operation];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                CHECK(encoder);
-                [encoder setComputePipelineState:pipeline];
-                [encoder setBuffer:packed offset:0 atIndex:0];
-                [encoder setBuffer:input offset:0 atIndex:1];
-                [encoder setBuffer:outputs[candidate] offset:0 atIndex:2];
-                uint32_t dims[4] = {rows, cols, 1, 0};
-                [encoder setBytes:dims length:sizeof dims atIndex:3];
-                [encoder setBytes:&scales[scale] length:sizeof(float) atIndex:4];
-                [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 1, 1)];
-                [encoder endEncoding];
+        for (size_t s = 0; s < sizeof scales / sizeof scales[0]; s++) {
+            float *ep = expected.contents;
+            for (uint32_t r = 0; r < rows; r++) {
+                double acc = 0.0;
+                for (uint32_t col = 0; col < cols; col++) {
+                    acc += (double)st_f8_e4m3_to_f32(wp[r * cols + col]) * (double)xp[col];
+                }
+                ep[r] = (float)(acc * (double)scales[s]);
             }
+            memset(output.contents, 0x5a, output.length);
+            id<MTLCommandBuffer> command = [owner->queue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            CHECK(encoder);
+            [encoder setComputePipelineState:owner->pipelines[METAL_PROJECT_FP8_FAST]];
+            [encoder setBuffer:packed offset:0 atIndex:0];
+            [encoder setBuffer:input offset:0 atIndex:1];
+            [encoder setBuffer:output offset:0 atIndex:2];
+            uint32_t dims[4] = {rows, cols, 1, 0};
+            [encoder setBytes:dims length:sizeof dims atIndex:3];
+            [encoder setBytes:&scales[s] length:sizeof(float) atIndex:4];
+            [encoder dispatchThreadgroups:MTLSizeMake((rows + 7) / 8, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder endEncoding];
             [command commit];
             [command waitUntilCompleted];
             CHECK(command.status == MTLCommandBufferStatusCompleted);
-            compare(outputs[1], outputs[0], rows);
-            for (size_t candidate = 0; candidate < 2; candidate++) {
-                for (size_t i = rows * 4; i < outputs[candidate].length; i++) {
-                    CHECK(((unsigned char *)outputs[candidate].contents)[i] == 0x5a);
-                }
+            compare_close(output, expected, rows);
+            for (size_t i = rows * sizeof(float); i < output.length; i++) {
+                CHECK(((unsigned char *)output.contents)[i] == 0x5a);
             }
         }
     }
-    puts("lookup/arithmetic scalar full outputs bitwise: finite codes/scales/tails PASS");
+    puts("project_fp8_fast awkward dimensions/scales/tails vs CPU oracle PASS");
 }
 
 static void run(LuneletteMetalOwner *owner, LuneletteMetalOwner *control,
@@ -306,7 +278,7 @@ static void test_fast_kernels(LuneletteMetalOwner *owner)
             count, prefix, max_abs);
     }
 
-    /* 2. Verify project_bf16_fast against reference project_bf16. */
+    /* 2. Verify project_bf16_fast against CPU double-precision oracle. */
     const uint32_t rows = 1027, cols = 3072;
     id<MTLBuffer> w = buffer(owner->device, (size_t)rows * cols * 2);
     id<MTLBuffer> x = buffer(owner->device, cols * sizeof(float));
@@ -320,17 +292,23 @@ static void test_fast_kernels(LuneletteMetalOwner *owner)
     for (size_t i = 0; i < cols; i++) {
         xp[i] = (float)((int)(i % 17) - 8) / 16.0f;
     }
+    float *rp = ref_y.contents;
+    for (uint32_t r = 0; r < rows; r++) {
+        double acc = 0.0;
+        for (uint32_t col = 0; col < cols; col++) {
+            acc += (double)st_bf16_to_f32(wp[(size_t)r * cols + col]) * (double)xp[col];
+        }
+        rp[r] = (float)acc;
+    }
     id<MTLCommandBuffer> cmd = [owner->queue commandBuffer];
     CHECK(cmd);
-    CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_PROJECT_BF16, w, x, ref_y,
-        rows, cols, 1, 1, 0));
     CHECK(!lunelette_metal_encode_operator(owner, cmd, METAL_PROJECT_BF16_FAST, w, x, fast_y,
         rows, cols, 1, 1, 0));
     [cmd commit];
     [cmd waitUntilCompleted];
     CHECK(cmd.status == MTLCommandBufferStatusCompleted);
     float max_abs = compare_close(fast_y, ref_y, rows);
-    printf("project_bf16_fast vs project_bf16 PASS (maxabs %.3e)\n", max_abs);
+    printf("project_bf16_fast vs CPU oracle PASS (maxabs %.3e)\n", max_abs);
 }
 
 int main(void)
@@ -350,8 +328,8 @@ int main(void)
         for (size_t i = 0; i < METAL_PIPELINE_COUNT; i++) {
             control->pipelines[i] = owner->pipelines[i];
         }
-        test_conversion_tail(owner);
-        test_scalar_lookup(owner);
+        test_conversion_f16_tail(owner);
+        test_fast_fp8_tails(owner);
         test_fast_kernels(owner);
         owner->memory.strategy = LUNELETTE_METAL_COMPACT_FP8_ARITHMETIC;
         owner->conversion_stage = buffer(device, 113246208 + 16);

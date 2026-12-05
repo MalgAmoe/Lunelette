@@ -149,7 +149,6 @@ int lunelette_metal_create_pipelines(LuneletteMetalOwner *owner, char *error, si
         return -1;
     }
     NSArray<NSString *> *names = @[@"project", @"norm", @"element", @"rope", @"scores", @"attend",
-        @"convert_fp8", @"project_fp8", @"project_fp8_lookup", @"project_bf16",
         @"element_fast", @"convert_fp8_f16", @"cast_f32_to_f16", @"scale_f32",
         @"project_fp8_fast", @"project_fp8_batch", @"project_bf16_fast",
         @"project_bf16_batch", @"attn_fused", @"rope_kv"];

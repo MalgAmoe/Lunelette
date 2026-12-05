@@ -587,8 +587,8 @@ int service_native_open(int argc, char **argv, service_generator *generator, uns
         "\"tokenizer_remote_identity\":\"content_hash_only_see_framing_evidence\","
         "\"model_load_count\":%u,\"loading_duration_ms\":%.3f,"
         "\"execution_strategy\":\"%s\",\"prefill\":\"%s\","
-        "\"precision_policy\":\"%s; FP32 activations norms embedding head KV; %s\","
-        "\"single_token_block_kernel\":\"%s\",\"head_kernel\":\"precise-FP32\","
+        "\"precision_policy\":\"%s; %s; %s\","
+        "\"single_token_block_kernel\":\"%s\",\"head_kernel\":\"%s\","
         "\"multi_token_block_kernel\":\"%s\","
         "\"context_capacity\":%u,\"prefill_chunk_size\":%u,\"event_bytes\":8192,"
         "\"long_context_validation\":\"%s\","
@@ -614,10 +614,13 @@ int service_native_open(int argc, char **argv, service_generator *generator, uns
             "\"replay_max_tokens\":16,\"replay_capture_limit\":16," : "",
         model_hash, tokenizer_hash, n->loads, (seconds() - start) * 1000, actual_strategy, prefill,
         memory.strategy ? "FP8 projection storage, FP32 reconstruction" : "FP32 resident weights",
+        memory.strategy ? "FP32 activations norms residual accumulation; FP16 KV and MPS staging" :
+            "FP32 activations norms embedding head KV",
         options.prefill == LUNELETTE_METAL_PREFILL_MPS ? "MPS accumulation unspecified" :
             "precise FP32 custom arithmetic",
         memory.strategy == LUNELETTE_METAL_COMPACT_FP8_LOOKUP ? "compact-FP8-lookup" :
             (memory.strategy ? "compact-FP8-arithmetic" : "precise-FP32"),
+        memory.strategy ? "vectorized-BF16-FP32-FMA" : "precise-FP32",
         memory.strategy ? (options.prefill == LUNELETTE_METAL_PREFILL_MPS ?
             "FP8-convert-stage-then-MPS" : "FP8-convert-stage-then-precise-FP32") :
             (options.prefill == LUNELETTE_METAL_PREFILL_MPS ? "MPS" : "precise-FP32"),
