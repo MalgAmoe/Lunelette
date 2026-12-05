@@ -36,7 +36,7 @@ That evidence supports a storage/execution regression control, **not independent
 
 ## Compact lookup evidence
 
-Lookup changes only single-token packed-byte reconstruction; scaling, reduction, multi-token conversion and tied head remain as documented in [engine reference](reference/engine.md#single-token-arithmetic-and-lookup). Its finite signed-zero-aware table check and bounded arithmetic/lookup full-logit replay comparisons establish their declared same-schedule regression relationship, not an independent reference result or universal performance winner.
+In the current build, both compact strategies share the fast compact path documented in [engine reference](reference/engine.md#compact-fast-path-kv-prefix-reuse-and-speculative-verification) (vectorized FMA decode, FP16 KV cache with FP32 attention math, and exact FP8→FP16 staging for MPS). Historically, lookup changed only single-token packed-byte reconstruction; its finite signed-zero-aware table check and bounded arithmetic/lookup full-logit replay comparisons at `d88541d56fd7790ba70d705f211f22b9167e1030` established that earlier same-schedule regression relationship, not an independent reference result.
 
 The original lookup integration is recorded at `d88541d56fd7790ba70d705f211f22b9167e1030`; subsequent source changes require their own tests and identities. Free-greedy workload panels are not full-logit comparisons. Use [controlled replay](development/replay.md) when explicitly authorized to collect matched trajectories; capture alone is not a comparison.
 
